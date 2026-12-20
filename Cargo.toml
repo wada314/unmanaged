@@ -8,8 +8,13 @@ description = "Heap containers that do not store the allocator inline and panic 
 repository = "https://github.com/wada314/unmanaged"
 readme = "README.md"
 
+[features]
+default = []
+derive = ["dep:unmanaged-derive"]
+
 [dependencies]
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
+unmanaged-derive = { path = "derive", version = "0.1.0", optional = true }
 
 # Explicitly do not inherit a parent workspace's [workspace.lints]
 # (e.g. when vendored as a puroro submodule).

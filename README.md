@@ -34,6 +34,17 @@ fn main() {
 }
 ```
 
+## Derive macros
+
+Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, DeallocateIn)]` from the `unmanaged-derive` proc-macro crate (located in `derive/`):
+
+```toml
+[dependencies]
+unmanaged = { version = "0.1", features = ["derive"] }
+```
+
+The allocator type is inferred from a single `Allocator`-bounded type parameter, or specified via `#[unmanaged(alloc = Type)]`. Enum variants used by `DefaultIn` are marked with `#[unmanaged(default)]`. See the `unmanaged-derive` crate documentation for all supported attributes (`crate`, `bound`, and per-trait bound overrides).
+
 ## License
 
 Licensed under the Apache License, Version 2.0.
