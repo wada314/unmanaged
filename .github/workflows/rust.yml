@@ -19,16 +19,36 @@ jobs:
           targets: x86_64-unknown-none
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Clippy
+      - name: Format (unmanaged-derive)
+        run: cargo fmt --manifest-path derive/Cargo.toml -- --check
+      - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test on the host (includes doctests)
+      - name: Clippy (all features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Clippy (unmanaged-derive)
+        run: cargo clippy --locked --manifest-path derive/Cargo.toml --all-targets -- -D warnings
+      - name: Test on the host (default features, includes doctests)
         run: cargo test --locked
-      - name: Check the library without std
+      - name: Test on the host (all features, includes doctests)
+        run: cargo test --locked --all-features
+      - name: Test unmanaged-derive
+        run: cargo test --locked --manifest-path derive/Cargo.toml
+      - name: Check the library without std (default features)
         run: cargo check --locked --target x86_64-unknown-none --lib
-      - name: Docs
+      - name: Check the library without std (all features)
+        run: cargo check --locked --target x86_64-unknown-none --lib --all-features
+      - name: Docs (default features)
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps
+      - name: Docs (all features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --all-features
+      - name: Docs (unmanaged-derive)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --manifest-path derive/Cargo.toml --no-deps
 
   miri:
     runs-on: ubuntu-latest
@@ -37,5 +57,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - name: Miri on deallocate, deallocate_buffer, with_alloc, and from_utf8_unchecked
-        run: cargo miri test --locked
+      - name: Miri on deallocate, deallocate_buffer, with_alloc, from_utf8_unchecked, and derive
+        run: cargo miri test --locked --all-features

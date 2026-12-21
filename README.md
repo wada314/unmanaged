@@ -34,6 +34,19 @@ fn main() {
 }
 ```
 
+## Derive macros
+
+Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, DeallocateIn)]` from the `unmanaged-derive` proc-macro crate (located in `derive/`):
+
+```toml
+[dependencies]
+unmanaged = { version = "0.1", features = ["derive"] }
+```
+
+The allocator type is inferred from a single `Allocator`-bounded type parameter (inline or in the `where` clause). When there is none, a fresh allocator type parameter is added to the generated `impl`. When there are multiple, implement the traits manually.
+
+`CloneIn` and `DeallocateIn` take no helper attributes. `DefaultIn` supports structs and enums with one variant marked `#[default]`. For unsupported shapes (unions, concrete allocators like `Global`, custom bounds, or a renamed `unmanaged` dependency), implement the traits manually. See the `unmanaged-derive` crate documentation for details.
+
 ## License
 
 Licensed under the Apache License, Version 2.0.

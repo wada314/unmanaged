@@ -1,0 +1,22 @@
+[package]
+name = "unmanaged-derive"
+version = "0.1.0"
+authors = ["Shohei Wada <pc@wada314.jp>"]
+edition = "2021"
+license = "Apache-2.0"
+description = "Derive macros for the unmanaged crate (CloneIn, DefaultIn, DeallocateIn)."
+repository = "https://github.com/wada314/unmanaged"
+readme = "README.md"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+
+# Explicitly do not inherit a parent workspace's [workspace.lints]
+# (e.g. when vendored as a puroro submodule).
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

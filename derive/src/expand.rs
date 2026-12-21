@@ -1,0 +1,787 @@
+//! Code generation for `CloneIn`, `DefaultIn`, and `DeallocateIn`.
+
+use ::std::collections::BTreeSet;
+
+use ::proc_macro2::{Span, TokenStream};
+use ::quote::{format_ident, quote};
+use ::syn::punctuated::Punctuated;
+use ::syn::{
+    Attribute, Data, DeriveInput, Error, Fields, GenericParam, Generics, Ident, Index, Meta,
+    Result, Token, TraitBoundModifier, Type, TypeParam, TypeParamBound, WherePredicate,
+};
+
+#[derive(Clone, Copy)]
+enum TraitKind {
+    Clone,
+    Default,
+    Deallocate,
+}
+
+impl TraitKind {
+    fn trait_ident(self) -> Ident {
+        match self {
+            Self::Clone => format_ident!("CloneIn"),
+            Self::Default => format_ident!("DefaultIn"),
+            Self::Deallocate => format_ident!("DeallocateIn"),
+        }
+    }
+
+    fn requires_alloc_clone(self) -> bool {
+        matches!(self, Self::Clone | Self::Default)
+    }
+}
+
+struct AllocSpec {
+    ty: Type,
+    /// `true` when a fresh allocator type parameter must be inserted into `impl<...>`.
+    is_fresh: bool,
+    /// Bare type parameter ident if the allocator is one of the item's type parameters.
+    alloc_param_ident: Option<Ident>,
+}
+
+pub(crate) fn expand_clone_in(input: &DeriveInput) -> Result<TokenStream> {
+    expand(input, TraitKind::Clone)
+}
+
+pub(crate) fn expand_default_in(input: &DeriveInput) -> Result<TokenStream> {
+    expand(input, TraitKind::Default)
+}
+
+pub(crate) fn expand_deallocate_in(input: &DeriveInput) -> Result<TokenStream> {
+    expand(input, TraitKind::Deallocate)
+}
+
+fn expand(input: &DeriveInput, kind: TraitKind) -> Result<TokenStream> {
+    if let Data::Union(data) = &input.data {
+        return Err(Error::new_spanned(
+            data.union_token,
+            "unmanaged derive macros do not support unions",
+        ));
+    }
+
+    let crate_path = quote!(::unmanaged);
+    let alloc_ident = Ident::new("__unmanaged_alloc", Span::mixed_site());
+
+    let body = match kind {
+        TraitKind::Clone => build_clone_in_body(input, &crate_path, &alloc_ident)?,
+        TraitKind::Default => build_default_in_body(input, &crate_path, &alloc_ident)?,
+        TraitKind::Deallocate => build_deallocate_in_body(input, &crate_path, &alloc_ident)?,
+    };
+
+    let alloc = resolve_alloc(&input.generics, input.ident.span())?;
+    let trait_ident = kind.trait_ident();
+    let item_ident = &input.ident;
+    let alloc_ty = &alloc.ty;
+
+    let (_, ty_generics, _) = input.generics.split_for_impl();
+    let mut impl_generics_src = input.generics.clone();
+    if alloc.is_fresh {
+        let ident = bare_type_param_ident(alloc_ty)
+            .expect("fresh allocator type is always a bare identifier");
+        // Insert after lifetimes so the generated parameter order stays valid
+        // across Rust versions.
+        let insert_idx = impl_generics_src
+            .params
+            .iter()
+            .position(|p| !matches!(p, GenericParam::Lifetime(_)))
+            .unwrap_or(impl_generics_src.params.len());
+        impl_generics_src.params.insert(
+            insert_idx,
+            GenericParam::Type(TypeParam::from(ident.clone())),
+        );
+    }
+
+    let predicates = &mut impl_generics_src.make_where_clause().predicates;
+    predicates.push(::syn::parse_quote!(#alloc_ty: #crate_path::__private::Allocator));
+    if kind.requires_alloc_clone() {
+        predicates.push(::syn::parse_quote!(#alloc_ty: ::core::clone::Clone));
+    }
+
+    for param in &input.generics.params {
+        if let GenericParam::Type(ty_param) = param {
+            if alloc.alloc_param_ident.as_ref() != Some(&ty_param.ident) {
+                let ident = &ty_param.ident;
+                predicates.push(::syn::parse_quote!(
+                    #ident: #crate_path::#trait_ident<#alloc_ty>
+                ));
+            }
+        }
+    }
+
+    let (impl_generics, _, where_clause) = impl_generics_src.split_for_impl();
+
+    let method = match kind {
+        TraitKind::Clone => quote! {
+            #[inline]
+            fn clone_in(&self, #alloc_ident: #alloc_ty) -> Self {
+                #body
+            }
+        },
+        TraitKind::Default => quote! {
+            #[inline]
+            fn default_in(#alloc_ident: #alloc_ty) -> Self {
+                #body
+            }
+        },
+        TraitKind::Deallocate => quote! {
+            #[inline]
+            unsafe fn deallocate_in(self, #alloc_ident: &#alloc_ty) {
+                #body
+            }
+        },
+    };
+
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics #crate_path::#trait_ident<#alloc_ty> for #item_ident #ty_generics #where_clause {
+            #method
+        }
+    })
+}
+
+fn resolve_alloc(generics: &Generics, span: Span) -> Result<AllocSpec> {
+    let type_params: BTreeSet<String> = generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(tp) => Some(tp.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    // Type and const parameters share the same namespace in Rust, so both
+    // must be avoided when picking a fresh allocator parameter name.
+    let existing_idents: BTreeSet<String> = generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(tp) => Some(tp.ident.to_string()),
+            GenericParam::Const(cp) => Some(cp.ident.to_string()),
+            GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+
+    let mut matches: Vec<Ident> = Vec::new();
+    for param in &generics.params {
+        if let GenericParam::Type(tp) = param {
+            if bounds_include_allocator(&tp.bounds) {
+                matches.push(tp.ident.clone());
+            }
+        }
+    }
+
+    if let Some(where_clause) = &generics.where_clause {
+        for pred in &where_clause.predicates {
+            if let WherePredicate::Type(pred_ty) = pred {
+                if pred_ty.lifetimes.is_none() {
+                    if let Some(ident) = bare_type_param_ident(&pred_ty.bounded_ty) {
+                        if type_params.contains(&ident.to_string())
+                            && bounds_include_allocator(&pred_ty.bounds)
+                            && !matches.iter().any(|existing| existing == ident)
+                        {
+                            matches.push(ident.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match matches.len() {
+        1 => {
+            let ident = matches.pop().expect("len checked to be 1");
+            Ok(AllocSpec {
+                ty: ::syn::parse_quote!(#ident),
+                is_fresh: false,
+                alloc_param_ident: Some(ident),
+            })
+        }
+        0 => {
+            let fresh = pick_fresh_ident(&existing_idents, span);
+            Ok(AllocSpec {
+                ty: ::syn::parse_quote!(#fresh),
+                is_fresh: true,
+                alloc_param_ident: None,
+            })
+        }
+        _ => {
+            let names = matches
+                .iter()
+                .map(Ident::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(Error::new(
+                span,
+                format!(
+                    "multiple `Allocator`-bounded type parameters found ({names}); \
+                     implement the trait manually"
+                ),
+            ))
+        }
+    }
+}
+
+fn pick_fresh_ident(existing: &BTreeSet<String>, span: Span) -> Ident {
+    let base = "__UnmanagedAlloc";
+    if !existing.contains(base) {
+        return Ident::new(base, span);
+    }
+    for n in 0usize.. {
+        let candidate = format!("{base}{n}");
+        if !existing.contains(&candidate) {
+            return Ident::new(&candidate, span);
+        }
+    }
+    unreachable!("usize space exhausted while picking fresh type parameter")
+}
+
+fn bare_type_param_ident(ty: &Type) -> Option<&Ident> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    if type_path.qself.is_some() || type_path.path.leading_colon.is_some() {
+        return None;
+    }
+    if type_path.path.segments.len() != 1 {
+        return None;
+    }
+    let seg = &type_path.path.segments[0];
+    if seg.arguments.is_empty() {
+        Some(&seg.ident)
+    } else {
+        None
+    }
+}
+
+fn bounds_include_allocator(bounds: &Punctuated<TypeParamBound, Token![+]>) -> bool {
+    bounds.iter().any(|bound| {
+        let TypeParamBound::Trait(trait_bound) = bound else {
+            return false;
+        };
+        if !matches!(trait_bound.modifier, TraitBoundModifier::None) {
+            return false;
+        }
+        trait_bound
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "Allocator" && seg.arguments.is_empty())
+    })
+}
+
+fn field_binding(index: usize) -> Ident {
+    Ident::new(&format!("__unmanaged_field_{index}"), Span::mixed_site())
+}
+
+fn parse_default_attr(attrs: &[Attribute]) -> Result<Option<Span>> {
+    let mut found = None;
+    for attr in attrs {
+        if !attr.path().is_ident("default") {
+            continue;
+        }
+        if !matches!(attr.meta, Meta::Path(_)) {
+            return Err(Error::new_spanned(
+                &attr.meta,
+                "`#[default]` does not take arguments",
+            ));
+        }
+        if found.is_some() {
+            return Err(Error::new_spanned(attr, "duplicate `#[default]` attribute"));
+        }
+        found = Some(
+            attr.path()
+                .get_ident()
+                .map_or_else(Span::call_site, Ident::span),
+        );
+    }
+    Ok(found)
+}
+
+fn reject_default_attr(attrs: &[Attribute]) -> Result<()> {
+    for attr in attrs {
+        if attr.path().is_ident("default") {
+            return Err(Error::new_spanned(
+                attr,
+                "`#[default]` is only valid on enum variants",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_field_default_attrs(fields: &Fields) -> Result<()> {
+    for field in fields {
+        reject_default_attr(&field.attrs)?;
+    }
+    Ok(())
+}
+
+fn alloc_arg(alloc_ident: &Ident, index: usize, total: usize) -> TokenStream {
+    if index + 1 < total {
+        quote!(::core::clone::Clone::clone(&#alloc_ident))
+    } else {
+        quote!(#alloc_ident)
+    }
+}
+
+fn build_clone_in_body(
+    input: &DeriveInput,
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> Result<TokenStream> {
+    match &input.data {
+        Data::Struct(data) => Ok(clone_in_struct(&data.fields, crate_path, alloc_ident)),
+        Data::Enum(data) => {
+            if data.variants.is_empty() {
+                return Ok(quote! {
+                    let _ = #alloc_ident;
+                    match *self {}
+                });
+            }
+            let any_fields = data.variants.iter().any(|v| !v.fields.is_empty());
+            let mut arms = Vec::with_capacity(data.variants.len());
+            for variant in &data.variants {
+                let vident = &variant.ident;
+                let total = variant.fields.len();
+                match &variant.fields {
+                    Fields::Unit => arms.push(quote!(Self::#vident => Self::#vident)),
+                    Fields::Unnamed(fields) => {
+                        let bindings: Vec<Ident> =
+                            (0..fields.unnamed.len()).map(field_binding).collect();
+                        let exprs: Vec<TokenStream> = bindings
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                let alloc = alloc_arg(alloc_ident, i, total);
+                                quote!(#crate_path::CloneIn::clone_in(#b, #alloc))
+                            })
+                            .collect();
+                        arms.push(quote!(
+                            Self::#vident(#(#bindings),*) => Self::#vident(#(#exprs),*)
+                        ));
+                    }
+                    Fields::Named(fields) => {
+                        let mut pats = Vec::with_capacity(total);
+                        let mut inits = Vec::with_capacity(total);
+                        for (i, field) in fields.named.iter().enumerate() {
+                            let fname = field.ident.as_ref().expect("named field has ident");
+                            let binding = field_binding(i);
+                            let alloc = alloc_arg(alloc_ident, i, total);
+                            pats.push(quote!(#fname: #binding));
+                            inits.push(
+                                quote!(#fname: #crate_path::CloneIn::clone_in(#binding, #alloc)),
+                            );
+                        }
+                        arms.push(quote!(
+                            Self::#vident { #(#pats),* } => Self::#vident { #(#inits),* }
+                        ));
+                    }
+                }
+            }
+            let unused = if any_fields {
+                quote!()
+            } else {
+                quote!(let _ = #alloc_ident;)
+            };
+            Ok(quote! {
+                #unused
+                match self {
+                    #(#arms,)*
+                }
+            })
+        }
+        Data::Union(_) => unreachable!("unions rejected in expand()"),
+    }
+}
+
+fn clone_in_struct(fields: &Fields, crate_path: &TokenStream, alloc_ident: &Ident) -> TokenStream {
+    let total = fields.len();
+    match fields {
+        Fields::Unit => quote! {
+            let _ = #alloc_ident;
+            Self
+        },
+        Fields::Unnamed(fields) => {
+            if fields.unnamed.is_empty() {
+                return quote! {
+                    let _ = #alloc_ident;
+                    Self()
+                };
+            }
+            let exprs: Vec<TokenStream> = (0..total)
+                .map(|i| {
+                    let idx = Index::from(i);
+                    let alloc = alloc_arg(alloc_ident, i, total);
+                    quote!(#crate_path::CloneIn::clone_in(&self.#idx, #alloc))
+                })
+                .collect();
+            quote!(Self(#(#exprs),*))
+        }
+        Fields::Named(fields) => {
+            if fields.named.is_empty() {
+                return quote! {
+                    let _ = #alloc_ident;
+                    Self {}
+                };
+            }
+            let inits: Vec<TokenStream> = fields
+                .named
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let fname = field.ident.as_ref().expect("named field has ident");
+                    let alloc = alloc_arg(alloc_ident, i, total);
+                    quote!(#fname: #crate_path::CloneIn::clone_in(&self.#fname, #alloc))
+                })
+                .collect();
+            quote!(Self { #(#inits),* })
+        }
+    }
+}
+
+fn build_default_in_body(
+    input: &DeriveInput,
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> Result<TokenStream> {
+    reject_default_attr(&input.attrs)?;
+
+    match &input.data {
+        Data::Struct(data) => {
+            reject_field_default_attrs(&data.fields)?;
+            Ok(default_in_fields(
+                quote!(Self),
+                &data.fields,
+                crate_path,
+                alloc_ident,
+            ))
+        }
+        Data::Enum(data) => {
+            let mut default_variant = None;
+            for variant in &data.variants {
+                reject_field_default_attrs(&variant.fields)?;
+                if let Some(span) = parse_default_attr(&variant.attrs)? {
+                    if default_variant.is_some() {
+                        return Err(Error::new(
+                            span,
+                            "multiple variants marked with `#[default]`",
+                        ));
+                    }
+                    default_variant = Some(variant);
+                }
+            }
+            let Some(variant) = default_variant else {
+                return Err(Error::new_spanned(
+                    &input.ident,
+                    "`#[derive(DefaultIn)]` on an enum requires one variant marked with `#[default]`",
+                ));
+            };
+            let vident = &variant.ident;
+            Ok(default_in_fields(
+                quote!(Self::#vident),
+                &variant.fields,
+                crate_path,
+                alloc_ident,
+            ))
+        }
+        Data::Union(_) => unreachable!("unions rejected in expand()"),
+    }
+}
+
+fn default_in_fields(
+    ctor: TokenStream,
+    fields: &Fields,
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> TokenStream {
+    let total = fields.len();
+    match fields {
+        Fields::Unit => quote! {
+            let _ = #alloc_ident;
+            #ctor
+        },
+        Fields::Unnamed(fields) => {
+            if fields.unnamed.is_empty() {
+                return quote! {
+                    let _ = #alloc_ident;
+                    #ctor()
+                };
+            }
+            let exprs: Vec<TokenStream> = (0..total)
+                .map(|i| {
+                    let alloc = alloc_arg(alloc_ident, i, total);
+                    quote!(#crate_path::DefaultIn::default_in(#alloc))
+                })
+                .collect();
+            quote!(#ctor(#(#exprs),*))
+        }
+        Fields::Named(fields) => {
+            if fields.named.is_empty() {
+                return quote! {
+                    let _ = #alloc_ident;
+                    #ctor {}
+                };
+            }
+            let inits: Vec<TokenStream> = fields
+                .named
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let fname = field.ident.as_ref().expect("named field has ident");
+                    let alloc = alloc_arg(alloc_ident, i, total);
+                    quote!(#fname: #crate_path::DefaultIn::default_in(#alloc))
+                })
+                .collect();
+            quote!(#ctor { #(#inits),* })
+        }
+    }
+}
+
+fn build_deallocate_in_body(
+    input: &DeriveInput,
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> Result<TokenStream> {
+    match &input.data {
+        Data::Struct(data) => Ok(deallocate_in_struct(&data.fields, crate_path, alloc_ident)),
+        Data::Enum(data) => {
+            if data.variants.is_empty() {
+                return Ok(quote! {
+                    let _ = #alloc_ident;
+                    match self {}
+                });
+            }
+            let any_fields = data.variants.iter().any(|v| !v.fields.is_empty());
+            let mut arms = Vec::with_capacity(data.variants.len());
+            for variant in &data.variants {
+                let vident = &variant.ident;
+                match &variant.fields {
+                    Fields::Unit => arms.push(quote!(Self::#vident => {})),
+                    Fields::Unnamed(fields) => {
+                        let bindings: Vec<Ident> =
+                            (0..fields.unnamed.len()).map(field_binding).collect();
+                        let calls = deallocate_calls(&bindings, crate_path, alloc_ident);
+                        arms.push(quote!(
+                            Self::#vident(#(#bindings),*) => {
+                                #(#calls)*
+                            }
+                        ));
+                    }
+                    Fields::Named(fields) => {
+                        let mut pats = Vec::with_capacity(fields.named.len());
+                        let mut bindings = Vec::with_capacity(fields.named.len());
+                        for (i, field) in fields.named.iter().enumerate() {
+                            let fname = field.ident.as_ref().expect("named field has ident");
+                            let binding = field_binding(i);
+                            pats.push(quote!(#fname: #binding));
+                            bindings.push(binding);
+                        }
+                        let calls = deallocate_calls(&bindings, crate_path, alloc_ident);
+                        arms.push(quote!(
+                            Self::#vident { #(#pats),* } => {
+                                #(#calls)*
+                            }
+                        ));
+                    }
+                }
+            }
+            let unused = if any_fields {
+                quote!()
+            } else {
+                quote!(let _ = #alloc_ident;)
+            };
+            Ok(quote! {
+                #unused
+                match self {
+                    #(#arms,)*
+                }
+            })
+        }
+        Data::Union(_) => unreachable!("unions rejected in expand()"),
+    }
+}
+
+fn deallocate_in_struct(
+    fields: &Fields,
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> TokenStream {
+    match fields {
+        Fields::Unit => quote! {
+            let Self = self;
+            let _ = #alloc_ident;
+        },
+        Fields::Unnamed(fields) => {
+            if fields.unnamed.is_empty() {
+                return quote! {
+                    let Self() = self;
+                    let _ = #alloc_ident;
+                };
+            }
+            let bindings: Vec<Ident> = (0..fields.unnamed.len()).map(field_binding).collect();
+            let calls = deallocate_calls(&bindings, crate_path, alloc_ident);
+            quote! {
+                let Self(#(#bindings),*) = self;
+                #(#calls)*
+            }
+        }
+        Fields::Named(fields) => {
+            if fields.named.is_empty() {
+                return quote! {
+                    let Self {} = self;
+                    let _ = #alloc_ident;
+                };
+            }
+            let mut pats = Vec::with_capacity(fields.named.len());
+            let mut bindings = Vec::with_capacity(fields.named.len());
+            for (i, field) in fields.named.iter().enumerate() {
+                let fname = field.ident.as_ref().expect("named field has ident");
+                let binding = field_binding(i);
+                pats.push(quote!(#fname: #binding));
+                bindings.push(binding);
+            }
+            let calls = deallocate_calls(&bindings, crate_path, alloc_ident);
+            quote! {
+                let Self { #(#pats),* } = self;
+                #(#calls)*
+            }
+        }
+    }
+}
+
+fn deallocate_calls(
+    bindings: &[Ident],
+    crate_path: &TokenStream,
+    alloc_ident: &Ident,
+) -> Vec<TokenStream> {
+    // Generated calls forward the caller's `DeallocateIn::deallocate_in` safety
+    // obligation on `#alloc_ident` for each destructured field in order.
+    bindings
+        .iter()
+        .map(|binding| {
+            quote! {
+                unsafe {
+                    #crate_path::DeallocateIn::deallocate_in(#binding, #alloc_ident)
+                };
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ::syn::DeriveInput;
+
+    use crate::expand::{expand_clone_in, expand_deallocate_in, expand_default_in, resolve_alloc};
+
+    fn parse(src: &str) -> DeriveInput {
+        ::syn::parse_str(src).expect("valid Rust syntax")
+    }
+
+    fn assert_err_contains(err: ::syn::Error, needle: &str) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains(needle),
+            "expected error containing {needle:?}, got {msg:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_unions_for_all_derives() {
+        let input = parse("union U { a: u32, b: f32 }");
+        assert_err_contains(expand_clone_in(&input).unwrap_err(), "unions");
+        assert_err_contains(expand_default_in(&input).unwrap_err(), "unions");
+        assert_err_contains(expand_deallocate_in(&input).unwrap_err(), "unions");
+
+        let attr_union = parse("#[default] union U { a: u32 }");
+        assert_err_contains(expand_default_in(&attr_union).unwrap_err(), "unions");
+    }
+
+    #[test]
+    fn default_in_enum_requires_single_default_variant() {
+        let none = parse("enum E { A, B }");
+        assert_err_contains(expand_default_in(&none).unwrap_err(), "#[default]");
+
+        let multiple = parse("enum E { #[default] A, #[default] B }");
+        assert_err_contains(
+            expand_default_in(&multiple).unwrap_err(),
+            "multiple variants",
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_allocator_params() {
+        let inline = parse("struct S<A1: Allocator, A2: Allocator> { a: A1, b: A2 }");
+        assert_err_contains(
+            expand_clone_in(&inline).unwrap_err(),
+            "multiple `Allocator`-bounded type parameters",
+        );
+
+        let mixed = parse("struct S<A1: Allocator, A2> where A2: Allocator { a: A1, b: A2 }");
+        assert_err_contains(
+            expand_clone_in(&mixed).unwrap_err(),
+            "multiple `Allocator`-bounded type parameters",
+        );
+
+        let hrtb = parse("struct S<A> where for<'a> A: Allocator { a: A }");
+        let spec = resolve_alloc(&hrtb.generics, hrtb.ident.span()).expect("should succeed");
+        assert!(spec.is_fresh);
+    }
+
+    #[test]
+    fn rejects_misplaced_and_malformed_default_attr() {
+        let on_struct = parse("#[default] struct S;");
+        assert_err_contains(
+            expand_default_in(&on_struct).unwrap_err(),
+            "only valid on enum variants",
+        );
+
+        let on_struct_field = parse("struct S { #[default] x: u32 }");
+        assert_err_contains(
+            expand_default_in(&on_struct_field).unwrap_err(),
+            "only valid on enum variants",
+        );
+
+        let on_variant_field = parse("enum E { A(#[default] u32) }");
+        assert_err_contains(
+            expand_default_in(&on_variant_field).unwrap_err(),
+            "only valid on enum variants",
+        );
+
+        let with_value = parse("enum E { #[default = true] A }");
+        assert_err_contains(
+            expand_default_in(&with_value).unwrap_err(),
+            "does not take arguments",
+        );
+
+        let with_list = parse("enum E { #[default()] A }");
+        assert_err_contains(
+            expand_default_in(&with_list).unwrap_err(),
+            "does not take arguments",
+        );
+
+        let dup_on_variant = parse("enum E { #[default] #[default] A }");
+        assert_err_contains(
+            expand_default_in(&dup_on_variant).unwrap_err(),
+            "duplicate `#[default]`",
+        );
+    }
+
+    #[test]
+    fn pick_fresh_ident_avoids_type_and_const_params() {
+        let ty_collision = parse("struct S<__UnmanagedAlloc>(__UnmanagedAlloc);");
+        let spec = resolve_alloc(&ty_collision.generics, ty_collision.ident.span())
+            .expect("should pick fresh ident");
+        assert!(spec.is_fresh);
+        let ty = &spec.ty;
+        assert_eq!(::quote::quote!(#ty).to_string(), "__UnmanagedAlloc0");
+
+        let const_collision =
+            parse("struct S<const __UnmanagedAlloc: usize>([u8; __UnmanagedAlloc]);");
+        let spec = resolve_alloc(&const_collision.generics, const_collision.ident.span())
+            .expect("should pick fresh ident");
+        assert!(spec.is_fresh);
+        let ty = &spec.ty;
+        assert_eq!(::quote::quote!(#ty).to_string(), "__UnmanagedAlloc0");
+    }
+}
