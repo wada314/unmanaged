@@ -1,8 +1,8 @@
 //! A heap-allocated box that omits the allocator *instance* while retaining
 //! the allocator *type* as a type parameter.
 
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::boxed::Box;
+use ::alloc::boxed::Box;
+use ::core::alloc::Allocator;
 use ::core::borrow::Borrow;
 use ::core::borrow::BorrowMut;
 use ::core::cmp::Ordering;
@@ -35,12 +35,22 @@ pub struct UnmanagedBox<T, A: Allocator> {
 
 impl<T, A: Allocator> UnmanagedBox<T, A> {
     /// Allocates through `alloc` and moves `value` into it.
+    ///
+    /// `alloc` is dropped on construction, so dropping it must not invalidate
+    /// the allocation (use a borrowed handle such as `&MyAllocator` whose
+    /// backing allocator outlives this box, or a static allocator like
+    /// `Global`; do not pass a standalone owning arena by value).
     #[must_use = "an UnmanagedBox must be released via `deallocate`/`into_inner`; dropping it panics"]
     pub fn new_in(value: T, alloc: A) -> Self {
         Self::from_box(Box::new_in(value, alloc))
     }
 
     /// Decomposes an existing [`Box<T, A>`] into the instance-less form.
+    ///
+    /// The allocator carried by `b` is dropped, so dropping it must not
+    /// invalidate the allocation (use a borrowed handle whose backing allocator
+    /// outlives this box, or a static allocator like `Global`; do not pass a
+    /// standalone owning arena by value).
     pub fn from_box(b: Box<T, A>) -> Self {
         let (ptr, _alloc) = Box::into_raw_with_allocator(b);
         Self {
@@ -53,7 +63,9 @@ impl<T, A: Allocator> UnmanagedBox<T, A> {
     /// Allocates a copy of the boxed value in `alloc`.
     ///
     /// The destination allocation is owned by `alloc`; it need not be the same
-    /// allocator instance that owns `self`.
+    /// allocator instance that owns `self`. If the box and its inner value will
+    /// be released with a single `&alloc`, `alloc.clone()` must return an
+    /// equivalent allocator.
     #[must_use = "an UnmanagedBox must be released via `deallocate`/`into_inner`; dropping it panics"]
     pub fn clone_in(&self, alloc: A) -> Self
     where
@@ -92,7 +104,7 @@ impl<T, A: Allocator> UnmanagedBox<T, A> {
         // SAFETY: caller guarantees `alloc` owns the slot; `ptr` is the live
         // allocation. `forget` prevents the panicking `Drop`.
         let b = unsafe { Box::<T, &A>::from_raw_in(ptr, alloc) };
-        let value = Box::into_inner(b);
+        let value = *b;
         // SAFETY: same `alloc` obligation as this method.
         unsafe { value.deallocate_in(alloc) };
     }
@@ -108,7 +120,7 @@ impl<T, A: Allocator> UnmanagedBox<T, A> {
     pub unsafe fn into_inner(self, alloc: A) -> T {
         // SAFETY: same `alloc` ownership obligation as this method.
         let b = unsafe { self.into_box(alloc) };
-        Box::into_inner(b)
+        *b
     }
 }
 
@@ -261,8 +273,8 @@ impl<T, A: Allocator> Drop for UnmanagedBox<T, A> {
 #[cfg(test)]
 mod tests {
     use super::UnmanagedBox;
+    use ::alloc::alloc::Global;
     use ::alloc::string::String;
-    use ::allocator_api2::alloc::Global;
     use ::core::hash::Hasher;
 
     #[test]

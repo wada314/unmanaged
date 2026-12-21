@@ -1,15 +1,15 @@
 //! An allocator-generic UTF-8 string type ([`String`]) and its instance-less
 //! counterpart ([`UnmanagedString`]).
 //!
-//! Neither `allocator_api2` nor `std` provide an allocator-generic `String`, so
+//! Neither `alloc` nor `std` provide an allocator-generic `String`, so
 //! this module defines [`String<A>`] as a thin wrapper over
-//! [`allocator_api2::vec::Vec<u8, A>`] that maintains the UTF-8 invariant. The
+//! [`Vec<u8, A>`](::alloc::vec::Vec) that maintains the UTF-8 invariant. The
 //! instance-less [`UnmanagedString`] mirrors [`crate::UnmanagedVec`]: growth
 //! happens through a [`StringGuard`] that derefs to a full `String<A>`.
 
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::alloc::Global;
-use ::allocator_api2::vec::Vec;
+use ::alloc::alloc::Global;
+use ::alloc::vec::Vec;
+use ::core::alloc::Allocator;
 use ::core::borrow::Borrow;
 use ::core::cmp::Ordering;
 use ::core::cmp::PartialEq;
@@ -179,8 +179,8 @@ impl<A: Allocator> String<A> {
     }
 
     /// Decomposes the string into raw parts and its allocator, without freeing.
-    pub fn into_raw_parts_with_alloc(self) -> (*mut u8, usize, usize, A) {
-        self.vec.into_raw_parts_with_alloc()
+    pub fn into_raw_parts_with_allocator(self) -> (*mut u8, usize, usize, A) {
+        self.vec.into_raw_parts_with_allocator()
     }
 }
 
@@ -369,6 +369,10 @@ impl<A: Allocator> UnmanagedString<A> {
     }
 
     /// Decomposes an owned [`String<A>`] into the instance-less representation.
+    ///
+    /// The allocator carried by `s` is dropped; dropping it must not invalidate
+    /// the buffer (use a handle whose backing allocator outlives this
+    /// `UnmanagedString`, or a static allocator like `Global`).
     pub fn from_string(s: String<A>) -> Self {
         Self {
             bytes: UnmanagedVec::from_vec(s.into_bytes()),
@@ -631,7 +635,7 @@ impl<A: Allocator> Drop for StringGuard<'_, A> {
         // SAFETY: `string` is initialized for the lifetime of the guard and is
         // taken exactly once here so `String`'s `Drop` does not free the buffer.
         let string = unsafe { ManuallyDrop::take(&mut self.string) };
-        let (ptr, len, cap, _alloc) = string.into_raw_parts_with_alloc();
+        let (ptr, len, cap, _alloc) = string.into_raw_parts_with_allocator();
         // SAFETY: parts came from the `String` rebuilt over `origin`'s buffer;
         // writing them back restores a valid unmanaged representation.
         unsafe { self.origin.set_raw_parts(ptr, len, cap) };
@@ -642,8 +646,8 @@ impl<A: Allocator> Drop for StringGuard<'_, A> {
 mod tests {
     use super::String;
     use super::UnmanagedString;
-    use ::allocator_api2::alloc::Global;
-    use ::allocator_api2::vec::Vec;
+    use ::alloc::alloc::Global;
+    use ::alloc::vec::Vec;
     use ::core::hash::Hasher;
 
     #[test]

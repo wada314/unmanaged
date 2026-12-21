@@ -1,8 +1,8 @@
 //! A growable array type that omits the allocator *instance* from its inline
 //! representation, while retaining the allocator *type* as a type parameter.
 
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::vec::Vec;
+use ::alloc::vec::Vec;
+use ::core::alloc::Allocator;
 use ::core::borrow::Borrow;
 use ::core::borrow::BorrowMut;
 use ::core::cmp::Ordering;
@@ -55,8 +55,11 @@ impl<T, A: Allocator> UnmanagedVec<T, A> {
     /// Decomposes an existing [`Vec`] into the instance-less representation.
     ///
     /// The allocator carried by `vec` is dropped; the buffer is transferred.
+    /// Dropping that allocator must not invalidate the buffer (use a handle
+    /// whose backing allocator outlives this `UnmanagedVec`, or a static
+    /// allocator like `Global`).
     pub fn from_vec(vec: Vec<T, A>) -> Self {
-        let (ptr, len, cap, _alloc) = vec.into_raw_parts_with_alloc();
+        let (ptr, len, cap, _alloc) = vec.into_raw_parts_with_allocator();
         Self {
             // SAFETY: `Vec` never yields a null data pointer.
             ptr: unsafe { NonNull::new_unchecked(ptr) },
@@ -91,7 +94,8 @@ impl<T, A: Allocator> UnmanagedVec<T, A> {
     ///
     /// Elements are deep-copied with [`CloneIn`]. The destination buffer is
     /// owned by `alloc`; it need not be the same allocator instance that owns
-    /// `self`.
+    /// `self`. When releasing the vector and its elements with a single
+    /// `&alloc`, `alloc.clone()` must produce an equivalent allocator.
     #[must_use = "an UnmanagedVec must be released via `deallocate`; dropping it panics"]
     pub fn clone_in(&self, alloc: A) -> Self
     where
@@ -184,6 +188,10 @@ impl<T, A: Allocator> UnmanagedVec<T, A> {
     }
 }
 
+/// Allocates an [`UnmanagedVec`] containing cloned elements in `alloc`.
+///
+/// When releasing the vector and its elements with a single `&alloc`,
+/// `alloc.clone()` must produce an equivalent allocator.
 impl<T, A> ToOwnedIn<A> for [T]
 where
     T: CloneIn<A>,
@@ -454,7 +462,7 @@ impl<T, A: Allocator> Drop for VecGuard<'_, T, A> {
         // SAFETY: `vec` is initialized for the lifetime of the guard and is
         // taken exactly once here so `Vec`'s `Drop` does not free the buffer.
         let vec = unsafe { ManuallyDrop::take(&mut self.vec) };
-        let (ptr, len, cap, _alloc) = vec.into_raw_parts_with_alloc();
+        let (ptr, len, cap, _alloc) = vec.into_raw_parts_with_allocator();
         // SAFETY: parts came from the `Vec` that was rebuilt over `origin`'s
         // buffer; writing them back restores a valid unmanaged representation.
         unsafe { self.origin.set_raw_parts(ptr, len, cap) };
@@ -465,7 +473,7 @@ impl<T, A: Allocator> Drop for VecGuard<'_, T, A> {
 mod tests {
     use super::UnmanagedVec;
     use crate::traits::ToOwnedIn;
-    use ::allocator_api2::alloc::Global;
+    use ::alloc::alloc::Global;
 
     #[test]
     fn grow_via_guard_then_deallocate() {
@@ -495,7 +503,7 @@ mod tests {
 
     #[test]
     fn from_vec_roundtrip() {
-        let mut vec = ::allocator_api2::vec::Vec::<u32, Global>::new_in(Global);
+        let mut vec = ::alloc::vec::Vec::<u32, Global>::new_in(Global);
         vec.extend([10, 20, 30]);
         let v = UnmanagedVec::from_vec(vec);
         assert_eq!(&v[..], &[10, 20, 30]);
@@ -631,6 +639,8 @@ mod tests {
         g.push(UnmanagedString::from_string(AString::from_str_in(
             "a", Global,
         )));
+        // Intentionally exercise `Vec::truncate(0)` rather than `clear()`.
+        #[allow(clippy::manual_clear)]
         g.truncate(0);
     }
 

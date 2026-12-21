@@ -3,12 +3,12 @@
 //! after its elements were removed, and UTF-8 conversions that must not drop
 //! the caller's bytes.
 
-use ::allocator_api2::alloc::AllocError;
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::alloc::Global;
+use ::core::alloc::AllocError;
+use ::core::alloc::Allocator;
 use ::core::alloc::Layout;
 use ::core::cell::Cell;
 use ::core::ptr::NonNull;
+use ::std::alloc::Global;
 use ::unmanaged::DeallocateIn;
 use ::unmanaged::DefaultIn;
 use ::unmanaged::String;
@@ -209,7 +209,7 @@ fn unchecked_valid_utf8_grows_through_with_alloc() {
     // SAFETY: `&alloc` owns this buffer.
     unsafe { text.deallocate(&&alloc) };
 
-    let mut owned_raw = ::allocator_api2::vec::Vec::<u8, _>::new_in(&alloc);
+    let mut owned_raw = ::std::vec::Vec::<u8, _>::new_in(&alloc);
     owned_raw.extend_from_slice(b"ok");
     assert!(::core::str::from_utf8(&owned_raw).is_ok());
     // SAFETY: `owned_raw` is valid UTF-8, checked above.
