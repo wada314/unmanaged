@@ -16,11 +16,10 @@
 //!
 //! # Example
 //!
-//! A zero-sized allocator like `Global` shows no size saving. The example below
-//! uses [bumpalo](https://crates.io/crates/bumpalo), the de facto standard
-//! third-party bump/arena allocator in Rust, where `&Bump`
-//! is a pointer-sized allocator handle. Storing `&Bump` once in `Record` instead
-//! of inside every collection field saves one pointer per additional field:
+//! The example below uses [bumpalo](https://crates.io/crates/bumpalo), the de
+//! facto standard third-party bump/arena allocator in Rust, where `&Bump` is a
+//! pointer-sized allocator handle. Storing `&Bump` once in `Record` instead of
+//! inside every collection field saves one pointer per additional field:
 //!
 //! ```
 //! use allocator_api2::vec::Vec;
