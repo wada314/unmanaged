@@ -86,8 +86,8 @@
 //!     values.extend([1, 2, 3]);
 //! }
 //!
-//! assert_eq!(&*record.label, "item");
-//! assert_eq!(&record.values[..], &[1, 2, 3]);
+//! assert_eq!(&record.label as &str, "item");
+//! assert_eq!(&record.values as &[u32], &[1, 2, 3]);
 //!
 //! // drop(record); // panics: its unmanaged fields cannot free themselves
 //! record.deallocate();
@@ -160,8 +160,8 @@
 //!     values.extend([1, 2, 3]);
 //! }
 //!
-//! assert_eq!(&**record.label, "item");
-//! assert_eq!(&record.values[..], &[1, 2, 3]);
+//! assert_eq!(&record.label as &str, "item");
+//! assert_eq!(&record.values as &[u32], &[1, 2, 3]);
 //!
 //! drop(record);
 //! ```
@@ -215,8 +215,8 @@
 //! let other_backing = MyAllocator::new();
 //! let other_alloc = &other_backing;
 //! let copy = record.clone_in(other_alloc);
-//! assert_eq!(&*copy.label, "item");
-//! assert_eq!(&copy.values[..], &[1, 2, 3]);
+//! assert_eq!(&copy.label as &str, "item");
+//! assert_eq!(&copy.values as &[u32], &[1, 2, 3]);
 //!
 //! // SAFETY: each record is released through the allocator that owns its buffers.
 //! unsafe {
