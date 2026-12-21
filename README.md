@@ -40,12 +40,41 @@ Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, 
 
 ```toml
 [dependencies]
-unmanaged = { version = "0.1", features = ["derive"] }
+unmanaged = { version = "0.2", features = ["derive"] }
+```
+
+```rust
+use allocator_api2::alloc::{Allocator, Global};
+use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct Record<A: Allocator> {
+    label: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+fn main() {
+    let mut record = Record::<Global>::default_in(Global);
+    // SAFETY: `Global` owns `record.label`.
+    unsafe { record.label.with_alloc(Global) }.push_str("item");
+    // SAFETY: `Global` owns `record.values`.
+    unsafe { record.values.with_alloc(Global) }.extend([1, 2, 3]);
+
+    let copy = record.clone_in(Global);
+    assert_eq!(&*copy.label, "item");
+    assert_eq!(&copy.values[..], &[1, 2, 3]);
+
+    // SAFETY: `Global` owns both records and their nested buffers.
+    unsafe {
+        record.deallocate_in(&Global);
+        copy.deallocate_in(&Global);
+    }
+}
 ```
 
 The allocator type is inferred from a single `Allocator`-bounded type parameter (inline or in the `where` clause). When there is none, a fresh allocator type parameter is added to the generated `impl`. When there are multiple, implement the traits manually.
 
-`CloneIn` and `DeallocateIn` take no helper attributes. `DefaultIn` supports structs and enums with one variant marked `#[default]`. For unsupported shapes (unions, concrete allocators like `Global`, custom bounds, or a renamed `unmanaged` dependency), implement the traits manually. See the `unmanaged-derive` crate documentation for details.
+`CloneIn` and `DeallocateIn` take no helper attributes. `DefaultIn` supports structs and enums with one variant marked `#[default]`. For unsupported shapes (unions, concrete allocators like `Global`, custom bounds, or a renamed `unmanaged` dependency), implement the traits manually. Non-`Copy` standard containers such as `Option<UnmanagedString<A>>` or tuples/arrays containing unmanaged values do not implement `CloneIn` / `DefaultIn` / `DeallocateIn` (due to the `Copy` blanket impls); wrap them in a local derived enum or struct, or implement the traits manually. See the `unmanaged-derive` crate documentation for details.
 
 ## License
 

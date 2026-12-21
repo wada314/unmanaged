@@ -15,7 +15,40 @@
 //! their panicking [`Drop`] impls.
 //!
 //! Enable the optional `derive` Cargo feature to re-export
-//! `#[derive(CloneIn, DefaultIn, DeallocateIn)]` from `unmanaged-derive`.
+//! `#[derive(CloneIn, DefaultIn, DeallocateIn)]` from `unmanaged-derive` for
+//! [`trait@CloneIn`], [`trait@DefaultIn`], and [`trait@DeallocateIn`]:
+//!
+//! ```
+//! # #[cfg(feature = "derive")]
+//! # fn main() {
+//! use allocator_api2::alloc::{Allocator, Global};
+//! use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
+//!
+//! #[derive(CloneIn, DefaultIn, DeallocateIn)]
+//! struct Record<A: Allocator> {
+//!     label: UnmanagedString<A>,
+//!     values: UnmanagedVec<u32, A>,
+//! }
+//!
+//! let mut record = Record::<Global>::default_in(Global);
+//! // SAFETY: `Global` owns `record.label`.
+//! unsafe { record.label.with_alloc(Global) }.push_str("item");
+//! // SAFETY: `Global` owns `record.values`.
+//! unsafe { record.values.with_alloc(Global) }.extend([1, 2, 3]);
+//!
+//! let copy = record.clone_in(Global);
+//! assert_eq!(&*copy.label, "item");
+//! assert_eq!(&copy.values[..], &[1, 2, 3]);
+//!
+//! // SAFETY: `Global` owns both records and their nested buffers.
+//! unsafe {
+//!     record.deallocate_in(&Global);
+//!     copy.deallocate_in(&Global);
+//! }
+//! # }
+//! # #[cfg(not(feature = "derive"))]
+//! # fn main() {}
+//! ```
 #![no_std]
 
 extern crate alloc;
