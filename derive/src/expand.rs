@@ -258,7 +258,9 @@ fn bounds_include_allocator(bounds: &Punctuated<TypeParamBound, Token![+]>) -> b
         let TypeParamBound::Trait(trait_bound) = bound else {
             return false;
         };
-        if !matches!(trait_bound.modifier, TraitBoundModifier::None) {
+        if trait_bound.lifetimes.is_some()
+            || !matches!(trait_bound.modifier, TraitBoundModifier::None)
+        {
             return false;
         }
         trait_bound
@@ -725,6 +727,16 @@ mod tests {
 
         let hrtb = parse("struct S<A> where for<'a> A: Allocator { a: A }");
         let spec = resolve_alloc(&hrtb.generics, hrtb.ident.span()).expect("should succeed");
+        assert!(spec.is_fresh);
+
+        let inline_hrtb = parse("struct S<A: for<'a> Allocator> { a: A }");
+        let spec =
+            resolve_alloc(&inline_hrtb.generics, inline_hrtb.ident.span()).expect("should succeed");
+        assert!(spec.is_fresh);
+
+        let where_bound_hrtb = parse("struct S<A> where A: for<'a> Allocator { a: A }");
+        let spec = resolve_alloc(&where_bound_hrtb.generics, where_bound_hrtb.ident.span())
+            .expect("should succeed");
         assert!(spec.is_fresh);
     }
 
