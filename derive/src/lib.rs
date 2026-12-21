@@ -82,12 +82,30 @@ use ::proc_macro::TokenStream;
 ///
 /// ```ignore
 /// use allocator_api2::alloc::Allocator;
-/// use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
+/// use unmanaged::{CloneIn, UnmanagedString, UnmanagedVec};
 ///
-/// #[derive(CloneIn, DefaultIn, DeallocateIn)]
-/// struct Record<A: Allocator> {
+/// #[derive(CloneIn)]
+/// struct Record<T, A: Allocator> {
 ///     label: UnmanagedString<A>,
-///     values: UnmanagedVec<u32, A>,
+///     values: UnmanagedVec<T, A>,
+/// }
+/// ```
+///
+/// Generates an implementation equivalent to:
+///
+/// ```ignore
+/// impl<T, A: Allocator> unmanaged::CloneIn<A> for Record<T, A>
+/// where
+///     A: Allocator + Clone,
+///     T: unmanaged::CloneIn<A>,
+/// {
+///     #[inline]
+///     fn clone_in(&self, alloc: A) -> Self {
+///         Self {
+///             label: unmanaged::CloneIn::clone_in(&self.label, alloc.clone()),
+///             values: unmanaged::CloneIn::clone_in(&self.values, alloc),
+///         }
+///     }
 /// }
 /// ```
 #[proc_macro_derive(CloneIn)]
@@ -114,17 +132,63 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 /// - Requires `A: Allocator + Clone` (including on 0- or 1-field types, for SemVer stability).
 /// - Adds `T: DefaultIn<A>` for every non-allocator type parameter `T`.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```ignore
 /// use allocator_api2::alloc::Allocator;
-/// use unmanaged::{DeallocateIn, DefaultIn, UnmanagedString};
+/// use unmanaged::{DefaultIn, UnmanagedString, UnmanagedVec};
 ///
-/// #[derive(DefaultIn, DeallocateIn)]
+/// #[derive(DefaultIn)]
+/// struct Record<T, A: Allocator> {
+///     label: UnmanagedString<A>,
+///     values: UnmanagedVec<T, A>,
+/// }
+/// ```
+///
+/// Generates an implementation equivalent to:
+///
+/// ```ignore
+/// impl<T, A: Allocator> unmanaged::DefaultIn<A> for Record<T, A>
+/// where
+///     A: Allocator + Clone,
+///     T: unmanaged::DefaultIn<A>,
+/// {
+///     #[inline]
+///     fn default_in(alloc: A) -> Self {
+///         Self {
+///             label: unmanaged::DefaultIn::default_in(alloc.clone()),
+///             values: unmanaged::DefaultIn::default_in(alloc),
+///         }
+///     }
+/// }
+/// ```
+///
+/// For an enum with `#[default]`:
+///
+/// ```ignore
+/// use allocator_api2::alloc::Allocator;
+/// use unmanaged::{DefaultIn, UnmanagedString};
+///
+/// #[derive(DefaultIn)]
 /// enum Entry<A: Allocator> {
 ///     #[default]
 ///     Empty,
 ///     Named(UnmanagedString<A>),
+/// }
+/// ```
+///
+/// Generates an implementation equivalent to:
+///
+/// ```ignore
+/// impl<A: Allocator> unmanaged::DefaultIn<A> for Entry<A>
+/// where
+///     A: Allocator + Clone,
+/// {
+///     #[inline]
+///     fn default_in(alloc: A) -> Self {
+///         let _ = alloc;
+///         Self::Empty
+///     }
 /// }
 /// ```
 #[proc_macro_derive(DefaultIn, attributes(default))]
@@ -154,12 +218,29 @@ pub fn derive_default_in(input: TokenStream) -> TokenStream {
 ///
 /// ```ignore
 /// use allocator_api2::alloc::Allocator;
-/// use unmanaged::{DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
+/// use unmanaged::{DeallocateIn, UnmanagedString, UnmanagedVec};
 ///
-/// #[derive(DefaultIn, DeallocateIn)]
-/// struct Record<A: Allocator> {
+/// #[derive(DeallocateIn)]
+/// struct Record<T, A: Allocator> {
 ///     label: UnmanagedString<A>,
-///     values: UnmanagedVec<u32, A>,
+///     values: UnmanagedVec<T, A>,
+/// }
+/// ```
+///
+/// Generates an implementation equivalent to:
+///
+/// ```ignore
+/// impl<T, A: Allocator> unmanaged::DeallocateIn<A> for Record<T, A>
+/// where
+///     A: Allocator,
+///     T: unmanaged::DeallocateIn<A>,
+/// {
+///     #[inline]
+///     unsafe fn deallocate_in(self, alloc: &A) {
+///         let Self { label, values } = self;
+///         unsafe { unmanaged::DeallocateIn::deallocate_in(label, alloc) };
+///         unsafe { unmanaged::DeallocateIn::deallocate_in(values, alloc) };
+///     }
 /// }
 /// ```
 #[proc_macro_derive(DeallocateIn)]
