@@ -82,67 +82,38 @@ Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, 
 unmanaged = { version = "0.2", features = ["derive"] }
 ```
 
-Using [`bumpalo`](https://crates.io/crates/bumpalo), the parent `Record` stores the allocator once alongside derived `RecordFields`, shrinking the inline footprint while implementing safe `Drop` cleanup via `DeallocateIn`:
-
 ```rust
 use allocator_api2::alloc::Allocator;
 use bumpalo::Bump;
-use core::mem::ManuallyDrop;
 use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
 
 #[derive(CloneIn, DefaultIn, DeallocateIn)]
-struct RecordFields<A: Allocator> {
+struct Record<A: Allocator> {
     label: UnmanagedString<A>,
     values: UnmanagedVec<u32, A>,
 }
 
-struct Record<A: Allocator> {
-    alloc: A,
-    fields: ManuallyDrop<RecordFields<A>>,
-}
-
-impl<A: Allocator + Clone> Record<A> {
-    fn new_in(alloc: A) -> Self {
-        let fields = RecordFields::default_in(alloc.clone());
-        Self {
-            alloc,
-            fields: ManuallyDrop::new(fields),
-        }
-    }
-
-    fn clone_in(&self, alloc: A) -> Self {
-        let fields = self.fields.clone_in(alloc.clone());
-        Self {
-            alloc,
-            fields: ManuallyDrop::new(fields),
-        }
-    }
-}
-
-impl<A: Allocator> Drop for Record<A> {
-    fn drop(&mut self) {
-        // SAFETY: `fields` is initialized until this single `take` in `drop`,
-        // and `self.alloc` owns all buffers stored inside `fields`.
-        unsafe {
-            let fields = ManuallyDrop::take(&mut self.fields);
-            fields.deallocate_in(&self.alloc);
-        }
-    }
-}
-
 fn main() {
     let bump = Bump::new();
-    let mut record = Record::new_in(&bump);
-    // SAFETY: `record.alloc` owns `record.fields.label`.
-    unsafe { record.fields.label.with_alloc(record.alloc) }.push_str("item");
-    // SAFETY: `record.alloc` owns `record.fields.values`.
-    unsafe { record.fields.values.with_alloc(record.alloc) }.extend([1, 2, 3]);
+    let alloc = &bump;
+
+    let mut record = Record::default_in(alloc);
+    // SAFETY: `alloc` owns `record.label`.
+    unsafe { record.label.with_alloc(alloc) }.push_str("item");
+    // SAFETY: `alloc` owns `record.values`.
+    unsafe { record.values.with_alloc(alloc) }.extend([1, 2, 3]);
 
     let other_bump = Bump::new();
-    let copy = record.clone_in(&other_bump);
-    assert_eq!(&*copy.fields.label, "item");
-    assert_eq!(&copy.fields.values[..], &[1, 2, 3]);
-    // Both `record` and `copy` release their fields via `Drop` using their own `alloc`.
+    let other_alloc = &other_bump;
+    let copy = record.clone_in(other_alloc);
+    assert_eq!(&*copy.label, "item");
+    assert_eq!(&copy.values[..], &[1, 2, 3]);
+
+    // SAFETY: each record is released through the allocator that owns its buffers.
+    unsafe {
+        record.deallocate_in(&alloc);
+        copy.deallocate_in(&other_alloc);
+    }
 }
 ```
 
