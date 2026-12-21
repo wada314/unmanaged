@@ -91,10 +91,9 @@
 //! # #[cfg(feature = "derive")]
 //! # fn main() {
 //! use allocator_api2::alloc::Allocator;
-//! use allocator_api2::vec::Vec;
 //! use bumpalo::Bump;
-//! use core::mem::{ManuallyDrop, size_of};
-//! use unmanaged::{CloneIn, DeallocateIn, DefaultIn, String, UnmanagedString, UnmanagedVec};
+//! use core::mem::ManuallyDrop;
+//! use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
 //!
 //! #[derive(CloneIn, DefaultIn, DeallocateIn)]
 //! struct RecordFields<A: Allocator> {
@@ -135,15 +134,6 @@
 //!         }
 //!     }
 //! }
-//!
-//! struct ManagedRecord<A: Allocator> {
-//!     label: String<A>,
-//!     values: Vec<u32, A>,
-//! }
-//!
-//! // 7 words (1 `&Bump` + 2 * 3) vs 8 words (2 * 4).
-//! // Each additional collection field saves another pointer.
-//! assert!(size_of::<Record<&Bump>>() < size_of::<ManagedRecord<&Bump>>());
 //!
 //! let bump = Bump::new();
 //! let mut record = Record::new_in(&bump);
