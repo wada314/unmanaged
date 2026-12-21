@@ -61,7 +61,7 @@ fn expand(input: &DeriveInput, kind: TraitKind) -> Result<TokenStream> {
         ));
     }
 
-    reject_nested_unmanaged_attrs(&input.data)?;
+    reject_nested_unmanaged_attrs(input)?;
     let crate_path = match parse_unmanaged_crate_path(&input.attrs)? {
         Some(path) => quote!(#path),
         None => quote!(::unmanaged),
@@ -374,6 +374,7 @@ fn parse_unmanaged_crate_path(attrs: &[Attribute]) -> Result<Option<Path>> {
                     ));
                 }
                 let path = value.call(Path::parse_mod_style)?;
+                validate_crate_path(&path)?;
                 crate_path = Some(path);
                 Ok(())
             } else {
@@ -392,6 +393,40 @@ fn parse_unmanaged_crate_path(attrs: &[Attribute]) -> Result<Option<Path>> {
     Ok(crate_path)
 }
 
+fn validate_crate_path(path: &Path) -> Result<()> {
+    let mut saw_non_relative_prefix = path.leading_colon.is_some();
+    for (idx, seg) in path.segments.iter().enumerate() {
+        let ident = &seg.ident;
+        if ident == "Self" {
+            return Err(Error::new_spanned(
+                ident,
+                "`Self` cannot be used in `#[unmanaged(crate = ...)]`",
+            ));
+        }
+        if ident == "crate" || ident == "self" {
+            if path.leading_colon.is_some() || idx > 0 {
+                return Err(Error::new_spanned(
+                    ident,
+                    "invalid module path in `#[unmanaged(crate = ...)]`",
+                ));
+            }
+            if ident == "crate" {
+                saw_non_relative_prefix = true;
+            }
+        } else if ident == "super" {
+            if saw_non_relative_prefix {
+                return Err(Error::new_spanned(
+                    ident,
+                    "invalid module path in `#[unmanaged(crate = ...)]`",
+                ));
+            }
+        } else {
+            saw_non_relative_prefix = true;
+        }
+    }
+    Ok(())
+}
+
 fn reject_unmanaged_attr(attrs: &[Attribute]) -> Result<()> {
     for attr in attrs {
         if attr.path().is_ident("unmanaged") {
@@ -404,8 +439,15 @@ fn reject_unmanaged_attr(attrs: &[Attribute]) -> Result<()> {
     Ok(())
 }
 
-fn reject_nested_unmanaged_attrs(data: &Data) -> Result<()> {
-    match data {
+fn reject_nested_unmanaged_attrs(input: &DeriveInput) -> Result<()> {
+    for param in &input.generics.params {
+        match param {
+            GenericParam::Lifetime(p) => reject_unmanaged_attr(&p.attrs)?,
+            GenericParam::Type(p) => reject_unmanaged_attr(&p.attrs)?,
+            GenericParam::Const(p) => reject_unmanaged_attr(&p.attrs)?,
+        }
+    }
+    match &input.data {
         Data::Struct(data) => {
             for field in &data.fields {
                 reject_unmanaged_attr(&field.attrs)?;
@@ -977,6 +1019,13 @@ mod tests {
             "unexpected Allocator bound: {default}"
         );
 
+        let empty_where = parse("struct S<A: Allocator> where { x: u32 }");
+        let empty_where_dealloc = expand_deallocate_in(&empty_where).unwrap().to_string();
+        assert!(
+            !empty_where_dealloc.contains("where"),
+            "unexpected dangling where clause: {empty_where_dealloc}"
+        );
+
         let inline_both = parse("struct S<A: Allocator + Clone = Global> { x: u32 }");
         for out in [
             expand_clone_in(&inline_both).unwrap().to_string(),
@@ -987,9 +1036,19 @@ mod tests {
         }
 
         let where_both = parse("struct S<A> where A: Allocator + ::core::clone::Clone { x: u32 }");
+        let where_core = parse("struct S<A> where A: Allocator + core::clone::Clone { x: u32 }");
         let mixed_std = parse("struct S<A: Allocator> where A: std::clone::Clone { x: u32 }");
+        let mixed_abs_std = parse("struct S<A: Allocator> where A: ::std::clone::Clone { x: u32 }");
+        let split_where = parse("struct S<A> where A: Allocator, A: Clone { x: u32 }");
         let mixed_rev = parse("struct S<A: Clone> where A: Allocator { x: u32 }");
-        for (input, expected_where_clones) in [(&where_both, 1), (&mixed_std, 1), (&mixed_rev, 0)] {
+        for (input, expected_where_clones) in [
+            (&where_both, 1),
+            (&where_core, 1),
+            (&mixed_std, 1),
+            (&mixed_abs_std, 1),
+            (&split_where, 1),
+            (&mixed_rev, 0),
+        ] {
             for out in [
                 expand_clone_in(input).unwrap().to_string(),
                 expand_default_in(input).unwrap().to_string(),
@@ -1017,8 +1076,22 @@ mod tests {
         let non_std = parse("struct S<A: Allocator + my_mod::Clone> { x: u32 }");
         let hrtb_where = parse("struct S<A: Allocator> where for<'a> A: Clone { x: u32 }");
         let hrtb_inline = parse("struct S<A: Allocator + for<'a> Clone> { x: u32 }");
+        let abs_single = parse("struct S<A: Allocator + ::Clone> { x: u32 }");
+        let with_args = parse("struct S<A: Allocator + Clone<u32>> { x: u32 }");
+        let maybe_bound = parse("struct S<A: Allocator + ?Clone> { x: u32 }");
+        let other_param = parse("struct S<T: Clone, A: Allocator> { t: T }");
+        let non_bare_ty = parse("struct S<A: Allocator> where &'static A: Clone { x: u32 }");
 
-        for input in [&non_std, &hrtb_where, &hrtb_inline] {
+        for input in [
+            &non_std,
+            &hrtb_where,
+            &hrtb_inline,
+            &abs_single,
+            &with_args,
+            &maybe_bound,
+            &other_param,
+            &non_bare_ty,
+        ] {
             for out in [
                 expand_clone_in(input).unwrap().to_string(),
                 expand_default_in(input).unwrap().to_string(),
@@ -1078,6 +1151,24 @@ mod tests {
             );
         }
 
+        let enum_input = parse(
+            "#[unmanaged(crate = ::custom::reexport)] enum E<T, A: Allocator> { #[default] Unit, Tuple(T), Named { x: A } }",
+        );
+        for out in [
+            expand_clone_in(&enum_input).unwrap().to_string(),
+            expand_default_in(&enum_input).unwrap().to_string(),
+            expand_deallocate_in(&enum_input).unwrap().to_string(),
+        ] {
+            assert!(
+                out.contains(":: custom :: reexport ::"),
+                "expected custom path in enum output: {out}"
+            );
+            assert!(
+                !out.contains(":: unmanaged"),
+                "unexpected default ::unmanaged path in enum output: {out}"
+            );
+        }
+
         let fresh = parse("#[unmanaged(crate = ::custom::reexport)] struct Fresh<T>(T);");
         for out in [
             expand_clone_in(&fresh).unwrap().to_string(),
@@ -1094,11 +1185,23 @@ mod tests {
             );
         }
 
-        let relative = parse("#[unmanaged(crate = crate::reexport)] struct R<A: Allocator>(A);");
-        assert!(expand_clone_in(&relative)
-            .unwrap()
-            .to_string()
-            .contains("crate :: reexport ::"));
+        let valid_paths = [
+            ("crate", "crate ::"),
+            ("crate::reexport", "crate :: reexport ::"),
+            ("self::reexport", "self :: reexport ::"),
+            ("super::super::reexport", "super :: super :: reexport ::"),
+            ("self::super::reexport", "self :: super :: reexport ::"),
+            ("::r#type::reexport", ":: r#type :: reexport ::"),
+        ];
+        for (path, expected) in valid_paths {
+            let src = format!("#[unmanaged(crate = {path})] struct P<A: Allocator>(A);");
+            let parsed = parse(&src);
+            let out = expand_clone_in(&parsed).unwrap().to_string();
+            assert!(
+                out.contains(expected),
+                "expected {expected:?} for {path:?}, got: {out}"
+            );
+        }
 
         let trailing =
             parse("#[unmanaged(crate = ::custom::reexport,)] struct Tr<A: Allocator>(A);");
@@ -1122,6 +1225,12 @@ mod tests {
             "at least one option",
         );
 
+        let valid_then_empty = parse("#[unmanaged(crate = ::a)] #[unmanaged()] struct S;");
+        assert_err_contains(
+            expand_clone_in(&valid_then_empty).unwrap_err(),
+            "at least one option",
+        );
+
         let unknown = parse("#[unmanaged(foo = ::bar)] struct S;");
         assert_err_contains(expand_clone_in(&unknown).unwrap_err(), "unsupported");
 
@@ -1131,8 +1240,44 @@ mod tests {
         let quoted = parse("#[unmanaged(crate = \"::foo\")] struct S;");
         assert_err_contains(expand_clone_in(&quoted).unwrap_err(), "without quotes");
 
-        let generics = parse("#[unmanaged(crate = ::foo::<u32>)] struct S;");
-        assert!(expand_clone_in(&generics).is_err());
+        let syntax_errors = [
+            "#[unmanaged(crate = )] struct S;",
+            "#[unmanaged(crate = ::foo::)] struct S;",
+            "#[unmanaged(crate = ::foo::<u32>)] struct S;",
+            "#[unmanaged(crate = ::foo<u32>)] struct S;",
+            "#[unmanaged(crate(foo))] struct S;",
+        ];
+        for src in syntax_errors {
+            let input = parse(src);
+            assert!(
+                expand_clone_in(&input).is_err(),
+                "expected syntax error for {src}"
+            );
+        }
+
+        let invalid_self_paths = [
+            "#[unmanaged(crate = Self)] struct S;",
+            "#[unmanaged(crate = ::Self)] struct S;",
+            "#[unmanaged(crate = foo::Self)] struct S;",
+        ];
+        for src in invalid_self_paths {
+            let input = parse(src);
+            assert_err_contains(expand_clone_in(&input).unwrap_err(), "`Self`");
+        }
+
+        let invalid_keyword_paths = [
+            "#[unmanaged(crate = ::crate)] struct S;",
+            "#[unmanaged(crate = ::self)] struct S;",
+            "#[unmanaged(crate = ::super)] struct S;",
+            "#[unmanaged(crate = foo::crate)] struct S;",
+            "#[unmanaged(crate = foo::self)] struct S;",
+            "#[unmanaged(crate = foo::super)] struct S;",
+            "#[unmanaged(crate = crate::super)] struct S;",
+        ];
+        for src in invalid_keyword_paths {
+            let input = parse(src);
+            assert_err_contains(expand_clone_in(&input).unwrap_err(), "invalid module path");
+        }
 
         let dup_same = parse("#[unmanaged(crate = ::a, crate = ::b)] struct S;");
         assert_err_contains(expand_clone_in(&dup_same).unwrap_err(), "duplicate `crate`");
@@ -1143,10 +1288,18 @@ mod tests {
             "duplicate `crate`",
         );
 
+        let attr_union = parse("#[unmanaged(crate = ::a)] union U { x: u32 }");
+        assert_err_contains(expand_clone_in(&attr_union).unwrap_err(), "unions");
+        assert_err_contains(expand_default_in(&attr_union).unwrap_err(), "unions");
+        assert_err_contains(expand_deallocate_in(&attr_union).unwrap_err(), "unions");
+
         let misplaced_cases = [
             "struct S { #[unmanaged(crate = ::a)] x: u32 }",
             "enum E { #[unmanaged(crate = ::a)] #[default] A }",
             "enum E { #[default] A(#[unmanaged(crate = ::a)] u32) }",
+            "struct S<#[unmanaged(crate = ::a)] A: Allocator> { x: u32 }",
+            "struct S<#[unmanaged(crate = ::a)] 'a, A: Allocator> { x: &'a A }",
+            "struct S<#[unmanaged(crate = ::a)] const N: usize>([u8; N]);",
         ];
         for src in misplaced_cases {
             let input = parse(src);

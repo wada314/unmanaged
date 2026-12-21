@@ -16,7 +16,7 @@
 //! - [`DeallocateIn`] — derives `unmanaged::DeallocateIn<A>` for structs and enums by releasing
 //!   each field in declaration order through `&alloc`.
 //!
-//! `CloneIn` and `DeallocateIn` accept `#[unmanaged(crate = path::to::unmanaged)]` on the container.
+//! All three derives accept `#[unmanaged(crate = path::to::unmanaged)]` on the container.
 //! `DefaultIn` additionally accepts `#[default]` on enum variants.
 //!
 //! `Copy` types already receive blanket implementations of `CloneIn` and `DeallocateIn` (and
@@ -46,12 +46,16 @@
 //!   `T: DeallocateIn<A>`.
 //! - `CloneIn` and `DefaultIn` require `A: Allocator + Clone` (including on 0- or 1-field types,
 //!   for SemVer stability if fields are later added); they clone `alloc` per field and expect
-//!   `alloc.clone()` to yield an equivalent allocator. Redundant `Allocator` and `core`/`std`
-//!   `Clone` bounds already present on `A` are omitted from the generated `where` clause.
-//! - `DeallocateIn` requires only `A: Allocator`, releases fields in declaration order, and
-//!   triggers E0509 for `Drop` types that have at least one non-`Copy` field. `Drop` types with
-//!   zero fields or only `Copy` fields (for example raw-pointer handles) still compile and run
-//!   `Drop::drop` at the end of `deallocate_in`, so implement `DeallocateIn` manually for those.
+//!   `alloc.clone()` to yield an equivalent allocator.
+//! - Redundant `Allocator` bounds already present on an inferred `A` are omitted (assuming the
+//!   matched `Allocator` bound implies `core::alloc::Allocator`). For `CloneIn` and `DefaultIn`,
+//!   redundant `Clone` bounds are also omitted syntactically when `A` carries `Clone`,
+//!   `core::clone::Clone`, or `std::clone::Clone` (assuming bare `Clone` is not shadowed).
+//! - `DeallocateIn` requires only `A: Allocator` (omitting redundant `Allocator` bounds as above),
+//!   releases fields in declaration order, and triggers E0509 for `Drop` types that have at least
+//!   one non-`Copy` field. `Drop` types with zero fields or only `Copy` fields (for example
+//!   raw-pointer handles) still compile and run `Drop::drop` at the end of `deallocate_in`, so
+//!   implement `DeallocateIn` manually for those.
 //! - If a field panics mid-`clone_in`, mid-`default_in`, or mid-`deallocate_in` (for example on
 //!   OOM), unwinding implicitly drops already-constructed or remaining unmanaged fields, which will
 //!   double-panic and abort (matching `UnmanagedBox::default_in` and `UnmanagedVec::clone_in`).
