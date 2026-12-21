@@ -71,6 +71,59 @@ fn main() {
 }
 ```
 
+## Implementing `Drop` with `ManuallyDrop`
+
+When a parent struct owns the allocator and callers should be able to drop it normally, wrap each unmanaged field in `ManuallyDrop` (`#[repr(transparent)]`, no extra size) and release them in `Drop` via `ManuallyDrop::take`:
+
+```rust
+use core::mem::ManuallyDrop;
+use unmanaged::{UnmanagedString, UnmanagedVec};
+
+struct Record<'a> {
+    alloc: &'a MyAllocator,
+    label: ManuallyDrop<UnmanagedString<&'a MyAllocator>>,
+    values: ManuallyDrop<UnmanagedVec<u32, &'a MyAllocator>>,
+}
+
+impl<'a> Record<'a> {
+    fn new_in(alloc: &'a MyAllocator) -> Self {
+        Self {
+            alloc,
+            label: ManuallyDrop::new(UnmanagedString::new(alloc)),
+            values: ManuallyDrop::new(UnmanagedVec::new(alloc)),
+        }
+    }
+}
+
+impl Drop for Record<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.alloc` owns both buffers, and `drop` runs once.
+        unsafe {
+            ManuallyDrop::take(&mut self.label).deallocate(&self.alloc);
+            ManuallyDrop::take(&mut self.values).deallocate(&self.alloc);
+        }
+    }
+}
+
+fn main() {
+    let alloc = MyAllocator::new();
+    let mut record = Record::new_in(&alloc);
+
+    {
+        // SAFETY: `record.alloc` owns `record.label` and `record.values`.
+        let mut label = unsafe { record.label.with_alloc(record.alloc) };
+        label.push_str("item");
+        let mut values = unsafe { record.values.with_alloc(record.alloc) };
+        values.extend([1, 2, 3]);
+    }
+
+    assert_eq!(&**record.label, "item");
+    assert_eq!(&record.values[..], &[1, 2, 3]);
+
+    drop(record);
+}
+```
+
 ## Derive macros
 
 Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, DeallocateIn)]` from the `unmanaged-derive` proc-macro crate (located in `derive/`):

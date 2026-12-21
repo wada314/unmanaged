@@ -93,6 +93,79 @@
 //! record.deallocate();
 //! ```
 //!
+//! # Implementing `Drop` with `ManuallyDrop`
+//!
+//! When a parent struct owns the allocator and callers should be able to drop
+//! it normally, wrap each unmanaged field in
+//! [`ManuallyDrop`](core::mem::ManuallyDrop) (`#[repr(transparent)]`, no extra
+//! size) and release them in [`Drop`] via `ManuallyDrop::take`:
+//!
+//! ```
+//! # use core::alloc::{AllocError, Allocator, Layout};
+//! # use core::ptr::NonNull;
+//! # use std::alloc::Global;
+//! # struct MyAllocator;
+//! # impl MyAllocator {
+//! #     fn new() -> Self {
+//! #         Self
+//! #     }
+//! # }
+//! # // SAFETY: delegates directly to `Global`.
+//! # unsafe impl Allocator for MyAllocator {
+//! #     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+//! #         Global.allocate(layout)
+//! #     }
+//! #     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+//! #         // SAFETY: `ptr` was allocated by `Global` through this allocator.
+//! #         unsafe { Global.deallocate(ptr, layout) }
+//! #     }
+//! # }
+//! use core::mem::ManuallyDrop;
+//! use unmanaged::{UnmanagedString, UnmanagedVec};
+//!
+//! struct Record<'a> {
+//!     alloc: &'a MyAllocator,
+//!     label: ManuallyDrop<UnmanagedString<&'a MyAllocator>>,
+//!     values: ManuallyDrop<UnmanagedVec<u32, &'a MyAllocator>>,
+//! }
+//!
+//! impl<'a> Record<'a> {
+//!     fn new_in(alloc: &'a MyAllocator) -> Self {
+//!         Self {
+//!             alloc,
+//!             label: ManuallyDrop::new(UnmanagedString::new(alloc)),
+//!             values: ManuallyDrop::new(UnmanagedVec::new(alloc)),
+//!         }
+//!     }
+//! }
+//!
+//! impl Drop for Record<'_> {
+//!     fn drop(&mut self) {
+//!         // SAFETY: `self.alloc` owns both buffers, and `drop` runs once.
+//!         unsafe {
+//!             ManuallyDrop::take(&mut self.label).deallocate(&self.alloc);
+//!             ManuallyDrop::take(&mut self.values).deallocate(&self.alloc);
+//!         }
+//!     }
+//! }
+//!
+//! let alloc = MyAllocator::new();
+//! let mut record = Record::new_in(&alloc);
+//!
+//! {
+//!     // SAFETY: `record.alloc` owns `record.label` and `record.values`.
+//!     let mut label = unsafe { record.label.with_alloc(record.alloc) };
+//!     label.push_str("item");
+//!     let mut values = unsafe { record.values.with_alloc(record.alloc) };
+//!     values.extend([1, 2, 3]);
+//! }
+//!
+//! assert_eq!(&**record.label, "item");
+//! assert_eq!(&record.values[..], &[1, 2, 3]);
+//!
+//! drop(record);
+//! ```
+//!
 //! # Derive macros
 //!
 //! Enable the optional `derive` Cargo feature to re-export
