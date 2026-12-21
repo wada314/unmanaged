@@ -4,13 +4,13 @@
 
 `unmanaged` removes that copy. `UnmanagedBox`, `UnmanagedVec`, and `UnmanagedString` keep the allocator *type*, so allocation and free stay type-checked, but they do not store the allocator *instance*. The parent owns one `A` and passes it in only when a field needs to grow or be freed. What remains in the field is the buffer. A vector or string also stores its length and capacity.
 
-A zero-sized allocator such as `Global` occupies no space either way. The saving appears when `A` carries state. A bump allocator is the usual case, and [`bumpalo`](https://crates.io/crates/bumpalo) is the de facto standard third-party crate for that in Rust; with its `allocator-api2` feature enabled, `&Bump` is a pointer-sized allocator handle rather than a zero-sized type.
+A zero-sized allocator such as `Global` occupies no space either way. The saving appears when `A` carries state. A bump allocator is the usual case, and [`bumpalo`](https://crates.io/crates/bumpalo) is the de facto standard third-party crate for that in Rust, where `&Bump` is a pointer-sized allocator handle rather than a zero-sized type.
 
 These types are `no_std`. A value no longer knows how to free itself, so dropping it panics. Free it by calling its `deallocate` method — `UnmanagedBox::deallocate`, `UnmanagedVec::deallocate`, or `UnmanagedString::deallocate` — and pass the allocator that owns the buffer. Nested unmanaged values are freed by that same call through `DeallocateIn`.
 
 ## Example
 
-The example below uses [`bumpalo`](https://crates.io/crates/bumpalo) (`bumpalo = { version = "3", features = ["allocator-api2"] }`), the de facto standard third-party bump/arena allocator in Rust. Storing `&Bump` once in `Record` instead of inside every collection field saves one pointer per additional field.
+The example below uses [`bumpalo`](https://crates.io/crates/bumpalo), the de facto standard third-party bump/arena allocator in Rust. Storing `&Bump` once in `Record` instead of inside every collection field saves one pointer per additional field.
 
 `UnmanagedVec::with_alloc` and `UnmanagedVec::deallocate` are `unsafe` methods: the value does not remember which allocator owns the buffer, so you must pass the same one that created it. The guard is essentially a mutable reference. While it lives, the unmanaged value stays borrowed and you mutate the buffer through the guard, as you would through `&mut Vec<T, A>`. Dropping the guard writes the pointer, length, and capacity back. It does not free the buffer.
 
@@ -82,7 +82,7 @@ Enable the optional `derive` feature to re-export `#[derive(CloneIn, DefaultIn, 
 unmanaged = { version = "0.2", features = ["derive"] }
 ```
 
-Using [`bumpalo`](https://crates.io/crates/bumpalo) (`bumpalo = { version = "3", features = ["allocator-api2"] }`), the parent `Record` stores the allocator once alongside derived `RecordFields`, shrinking the inline footprint while implementing safe `Drop` cleanup via `DeallocateIn`:
+Using [`bumpalo`](https://crates.io/crates/bumpalo), the parent `Record` stores the allocator once alongside derived `RecordFields`, shrinking the inline footprint while implementing safe `Drop` cleanup via `DeallocateIn`:
 
 ```rust
 use allocator_api2::alloc::Allocator;
