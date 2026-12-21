@@ -20,3 +20,7 @@ unmanaged-derive = { path = "derive", version = "0.1.0", optional = true }
 # (e.g. when vendored as a puroro submodule).
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+[[test]]
+name = "derive"
+required-features = ["derive"]

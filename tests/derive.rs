@@ -1,9 +1,8 @@
-#![cfg(feature = "derive")]
 //! Integration tests for `#[derive(CloneIn, DefaultIn, DeallocateIn)]`.
 
 use ::allocator_api2::alloc::{AllocError, Allocator, Global};
 use ::core::alloc::Layout;
-use ::core::cell::Cell;
+use ::core::cell::{Cell, RefCell};
 use ::core::marker::PhantomData;
 use ::core::ptr::NonNull;
 use ::unmanaged::{
@@ -48,6 +47,21 @@ unsafe impl Allocator for CountingAllocator {
         self.deallocations.set(self.deallocations.get() + 1);
         // SAFETY: `ptr` was handed out by `Global` via this allocator.
         unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+/// Non-`Copy`, non-`Clone` handle forwarding to `CountingAllocator`.
+struct NonCloneAlloc<'a>(&'a CountingAllocator);
+
+// SAFETY: forwards every allocation and deallocation directly to `self.0`.
+unsafe impl Allocator for NonCloneAlloc<'_> {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.0.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: `ptr` was handed out by `self.0`.
+        unsafe { self.0.deallocate(ptr, layout) }
     }
 }
 
@@ -272,8 +286,25 @@ struct Tagged<'a, A: Allocator, const N: usize = 4> {
     buf: UnmanagedString<A>,
 }
 
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct FreshTagged<'a, const N: usize> {
+    tag: &'a str,
+    marker: PhantomData<[u8; N]>,
+}
+
+#[allow(non_upper_case_globals)]
+mod const_collision {
+    use ::unmanaged::{CloneIn, DeallocateIn};
+
+    #[derive(CloneIn, DeallocateIn)]
+    pub struct ConstCollision<const __UnmanagedAlloc: usize> {
+        pub data: [u8; __UnmanagedAlloc],
+    }
+}
+use const_collision::ConstCollision;
+
 #[test]
-fn lifetime_and_const_generic_with_default() {
+fn lifetime_and_const_generic_cases() {
     let alloc = CountingAllocator::new();
     let mut val = Tagged::<&CountingAllocator>::default_in(&alloc);
     val.tag = "static";
@@ -286,119 +317,24 @@ fn lifetime_and_const_generic_with_default() {
         val.deallocate_in(&&alloc);
         cloned.deallocate_in(&&alloc);
     }
-    alloc.assert_balanced();
-}
 
-#[derive(CloneIn, DefaultIn, DeallocateIn)]
-#[unmanaged(alloc = A1, bound = "")]
-struct MultiAlloc<A1: Allocator, A2: Allocator> {
-    primary: UnmanagedString<A1>,
-    _secondary: PhantomData<A2>,
-}
-
-#[test]
-fn disambiguates_multiple_allocator_params() {
-    let alloc = CountingAllocator::new();
-    let mut val = MultiAlloc::<&CountingAllocator, Global>::default_in(&alloc);
-    push_str(&mut val.primary, &alloc, "multi");
-    let cloned = val.clone_in(&alloc);
-    assert_eq!(&*cloned.primary, "multi");
-    // SAFETY: `&alloc` owns both values.
+    let mut fresh = FreshTagged::<8>::default_in(&alloc);
+    fresh.tag = "fresh";
+    let fresh_clone = fresh.clone_in(&alloc);
+    assert_eq!(fresh_clone.tag, "fresh");
+    // SAFETY: `FreshTagged` owns no heap buffers.
     unsafe {
-        val.deallocate_in(&&alloc);
-        cloned.deallocate_in(&&alloc);
-    }
-    alloc.assert_balanced();
-}
-
-#[derive(CloneIn, DefaultIn, DeallocateIn)]
-#[unmanaged(alloc = Global)]
-struct GlobalOnly {
-    text: UnmanagedString<Global>,
-}
-
-#[derive(CloneIn, DefaultIn, DeallocateIn)]
-#[unmanaged(alloc = &'a CountingAllocator)]
-struct RefAllocOnly<'a> {
-    text: UnmanagedString<&'a CountingAllocator>,
-}
-
-#[test]
-fn concrete_allocator_and_borrowed_concrete_allocator() {
-    let mut g = GlobalOnly::default_in(Global);
-    push_str(&mut g.text, Global, "global");
-    let g2 = g.clone_in(Global);
-    assert_eq!(&*g2.text, "global");
-    // SAFETY: `Global` owns both values.
-    unsafe {
-        g.deallocate_in(&Global);
-        g2.deallocate_in(&Global);
+        fresh.deallocate_in(&&alloc);
+        fresh_clone.deallocate_in(&&alloc);
     }
 
-    let alloc = CountingAllocator::new();
-    let mut r = RefAllocOnly::default_in(&alloc);
-    push_str(&mut r.text, &alloc, "borrowed");
-    let r2 = r.clone_in(&alloc);
-    assert_eq!(&*r2.text, "borrowed");
-    // SAFETY: `&alloc` owns both values.
+    let buf = ConstCollision::<3> { data: [1, 2, 3] };
+    let buf_clone = buf.clone_in(&alloc);
+    assert_eq!(buf_clone.data, [1, 2, 3]);
+    // SAFETY: `ConstCollision` owns no heap buffers.
     unsafe {
-        r.deallocate_in(&&alloc);
-        r2.deallocate_in(&&alloc);
-    }
-    alloc.assert_balanced();
-}
-
-struct NonImpl;
-
-#[derive(CloneIn, DefaultIn, DeallocateIn)]
-#[unmanaged(bound = "")]
-struct PhantomCarrier<T, A: Allocator> {
-    text: UnmanagedString<A>,
-    _marker: PhantomData<T>,
-}
-
-trait AssocHolder {
-    type Item;
-}
-
-impl AssocHolder for () {
-    type Item = u32;
-}
-
-#[derive(CloneIn, DefaultIn, DeallocateIn)]
-#[unmanaged(
-    clone_in(bound = "H::Item: ::unmanaged::CloneIn<A>"),
-    default_in(bound = "H::Item: ::unmanaged::DefaultIn<A>"),
-    deallocate_in(bound = "H::Item: ::unmanaged::DeallocateIn<A>")
-)]
-struct AssocStruct<H: AssocHolder, A: Allocator> {
-    item: H::Item,
-    text: UnmanagedString<A>,
-}
-
-#[test]
-fn bound_override_and_per_trait_bounds() {
-    let alloc = CountingAllocator::new();
-    let mut phantom = PhantomCarrier::<NonImpl, &CountingAllocator>::default_in(&alloc);
-    push_str(&mut phantom.text, &alloc, "phantom");
-    let phantom2 = phantom.clone_in(&alloc);
-    assert_eq!(&*phantom2.text, "phantom");
-    // SAFETY: `&alloc` owns both values.
-    unsafe {
-        phantom.deallocate_in(&&alloc);
-        phantom2.deallocate_in(&&alloc);
-    }
-
-    let mut assoc = AssocStruct::<(), &CountingAllocator>::default_in(&alloc);
-    assoc.item = 10;
-    push_str(&mut assoc.text, &alloc, "assoc");
-    let assoc2 = assoc.clone_in(&alloc);
-    assert_eq!(assoc2.item, 10);
-    assert_eq!(&*assoc2.text, "assoc");
-    // SAFETY: `&alloc` owns both values.
-    unsafe {
-        assoc.deallocate_in(&&alloc);
-        assoc2.deallocate_in(&&alloc);
+        buf.deallocate_in(&&alloc);
+        buf_clone.deallocate_in(&&alloc);
     }
     alloc.assert_balanced();
 }
@@ -407,6 +343,8 @@ fn bound_override_and_per_trait_bounds() {
 struct HygieneFields<A: Allocator> {
     alloc: UnmanagedString<A>,
     r#type: UnmanagedString<A>,
+    __unmanaged_alloc: UnmanagedString<A>,
+    __unmanaged_field_0: UnmanagedString<A>,
 }
 
 #[test]
@@ -415,9 +353,18 @@ fn field_named_alloc_and_raw_identifier() {
     let mut val = HygieneFields::<&CountingAllocator>::default_in(&alloc);
     push_str(&mut val.alloc, &alloc, "alloc-field");
     push_str(&mut val.r#type, &alloc, "raw-ident");
+    push_str(&mut val.__unmanaged_alloc, &alloc, "synthetic-alloc-field");
+    push_str(
+        &mut val.__unmanaged_field_0,
+        &alloc,
+        "synthetic-binding-field",
+    );
     let cloned = val.clone_in(&alloc);
     assert_eq!(&*cloned.alloc, "alloc-field");
     assert_eq!(&*cloned.r#type, "raw-ident");
+    assert_eq!(&*cloned.__unmanaged_alloc, "synthetic-alloc-field");
+    assert_eq!(&*cloned.__unmanaged_field_0, "synthetic-binding-field");
+
     // SAFETY: `&alloc` owns both values.
     unsafe {
         val.deallocate_in(&&alloc);
@@ -453,7 +400,7 @@ fn public_struct_wrapping_private_struct() {
 
 #[derive(CloneIn, DefaultIn, DeallocateIn)]
 enum UnitDefaultEnum<A: Allocator> {
-    #[unmanaged(default)]
+    #[default]
     Empty,
     Tuple(u32, UnmanagedString<A>),
     Named {
@@ -464,19 +411,26 @@ enum UnitDefaultEnum<A: Allocator> {
 
 #[derive(CloneIn, DefaultIn, DeallocateIn)]
 enum TupleDefaultEnum<A: Allocator> {
-    #[unmanaged(default)]
+    #[default]
     Pair(u32, UnmanagedString<A>),
     Other,
 }
 
 #[derive(CloneIn, DefaultIn, DeallocateIn)]
 enum NamedDefaultEnum<A: Allocator> {
-    #[unmanaged(default)]
+    #[default]
     Data {
         label: UnmanagedString<A>,
         count: u8,
     },
     Other,
+}
+
+#[derive(Default, CloneIn, DefaultIn, DeallocateIn, PartialEq, Eq, Debug)]
+enum FieldlessMode {
+    #[default]
+    Fast,
+    Slow,
 }
 
 #[derive(CloneIn, DeallocateIn)]
@@ -541,10 +495,19 @@ fn enums_with_all_variant_shapes() {
     } else {
         panic!("expected Pair variant");
     }
+    let td_clone = td.clone_in(&alloc_b);
+    match &td_clone {
+        TupleDefaultEnum::Pair(n, text) => {
+            assert_eq!(*n, 8);
+            assert_eq!(&**text, "td");
+        }
+        TupleDefaultEnum::Other => panic!("expected Pair variant"),
+    }
     let td_other = TupleDefaultEnum::<&CountingAllocator>::Other;
-    // SAFETY: `&alloc_a` owns `td` and `td_other`.
+    // SAFETY: each value is released with its owning allocator.
     unsafe {
         td.deallocate_in(&&alloc_a);
+        td_clone.deallocate_in(&&alloc_b);
         td_other.deallocate_in(&&alloc_a);
     }
 
@@ -555,81 +518,96 @@ fn enums_with_all_variant_shapes() {
     } else {
         panic!("expected Data variant");
     }
+    let nd_clone = nd.clone_in(&alloc_b);
+    match &nd_clone {
+        NamedDefaultEnum::Data { label, count } => {
+            assert_eq!(&**label, "nd");
+            assert_eq!(*count, 2);
+        }
+        NamedDefaultEnum::Other => panic!("expected Data variant"),
+    }
     let nd_other = NamedDefaultEnum::<&CountingAllocator>::Other;
-    // SAFETY: `&alloc_a` owns `nd` and `nd_other`.
+    // SAFETY: each value is released with its owning allocator.
     unsafe {
         nd.deallocate_in(&&alloc_a);
+        nd_clone.deallocate_in(&&alloc_b);
         nd_other.deallocate_in(&&alloc_a);
     }
 
-    fn assert_uninhabited_traits<T: CloneIn<Global> + DeallocateIn<Global>>() {}
+    let mode = FieldlessMode::default_in(&alloc_a);
+    assert_eq!(mode, FieldlessMode::default());
+    let mode_clone = mode.clone_in(&alloc_b);
+    assert_eq!(mode_clone, FieldlessMode::Fast);
+    let slow = FieldlessMode::Slow;
+    let slow_clone = slow.clone_in(&alloc_b);
+    assert_eq!(slow_clone, FieldlessMode::Slow);
+    // SAFETY: fieldless enum owns no heap buffers.
+    unsafe {
+        mode.deallocate_in(&&alloc_a);
+        mode_clone.deallocate_in(&&alloc_b);
+        slow.deallocate_in(&&alloc_a);
+        slow_clone.deallocate_in(&&alloc_b);
+    }
+
+    fn assert_uninhabited_traits<
+        T: CloneIn<Global> + DeallocateIn<Global> + DeallocateIn<CountingAllocator>,
+    >() {
+    }
     assert_uninhabited_traits::<Uninhabited>();
 
     alloc_a.assert_balanced();
     alloc_b.assert_balanced();
 }
 
+struct OrderTracker<'a> {
+    id: u32,
+    log: &'a RefCell<Vec<u32>>,
+}
+
+impl<A: Allocator> DeallocateIn<A> for OrderTracker<'_> {
+    unsafe fn deallocate_in(self, _alloc: &A) {
+        self.log.borrow_mut().push(self.id);
+    }
+}
+
+#[derive(DeallocateIn)]
+struct OrderedFields<'a> {
+    first: OrderTracker<'a>,
+    second: OrderTracker<'a>,
+    third: OrderTracker<'a>,
+}
+
+#[test]
+fn deallocate_in_releases_fields_in_declaration_order() {
+    let log = RefCell::new(Vec::new());
+    let value = OrderedFields {
+        first: OrderTracker { id: 1, log: &log },
+        second: OrderTracker { id: 2, log: &log },
+        third: OrderTracker { id: 3, log: &log },
+    };
+    let alloc = CountingAllocator::new();
+    // SAFETY: `OrderTracker::deallocate_in` only records release order.
+    unsafe { value.deallocate_in(&alloc) };
+    assert_eq!(&*log.borrow(), &[1, 2, 3]);
+    alloc.assert_balanced();
+}
+
 #[derive(DeallocateIn)]
 struct NonCloneAllocHolder<A: Allocator> {
-    text: UnmanagedString<A>,
+    first: UnmanagedString<A>,
+    second: UnmanagedString<A>,
 }
 
 #[test]
 fn deallocate_in_does_not_require_clone_on_allocator() {
-    let alloc = CountingAllocator::new();
+    let backing = CountingAllocator::new();
     let holder = NonCloneAllocHolder {
-        text: UnmanagedString::default_in(alloc),
+        first: UnmanagedString::from_string(String::from_str_in("one", NonCloneAlloc(&backing))),
+        second: UnmanagedString::from_string(String::from_str_in("two", NonCloneAlloc(&backing))),
     };
-    let alloc_ref = CountingAllocator::new();
-    // Note: `holder.text` is empty (never allocated), so passing `&alloc_ref`
-    // verifies `DeallocateIn<CountingAllocator>` compiles without `Clone`.
-    // SAFETY: `holder.text` holds no heap allocation.
-    unsafe { holder.deallocate_in(&alloc_ref) };
-    alloc_ref.assert_balanced();
-}
-
-mod custom_crate_bare {
-    use ::unmanaged as my_unmanaged;
-    use ::unmanaged::{CloneIn, DeallocateIn, DefaultIn};
-
-    #[derive(CloneIn, DefaultIn, DeallocateIn)]
-    #[unmanaged(crate = my_unmanaged)]
-    pub struct BarePath<A: ::allocator_api2::alloc::Allocator> {
-        pub text: my_unmanaged::UnmanagedString<A>,
-    }
-}
-
-mod custom_crate_str {
-    use ::unmanaged as my_unmanaged;
-    use ::unmanaged::{CloneIn, DeallocateIn, DefaultIn};
-
-    #[derive(CloneIn, DefaultIn, DeallocateIn)]
-    #[unmanaged(crate = "my_unmanaged")]
-    pub struct StrPath<A: ::allocator_api2::alloc::Allocator> {
-        pub text: my_unmanaged::UnmanagedString<A>,
-    }
-}
-
-#[test]
-fn custom_crate_path_bare_and_string() {
-    let alloc = CountingAllocator::new();
-
-    let mut bare = custom_crate_bare::BarePath::<&CountingAllocator>::default_in(&alloc);
-    push_str(&mut bare.text, &alloc, "bare");
-    let bare2 = bare.clone_in(&alloc);
-    assert_eq!(&*bare2.text, "bare");
-
-    let mut str_path = custom_crate_str::StrPath::<&CountingAllocator>::default_in(&alloc);
-    push_str(&mut str_path.text, &alloc, "str");
-    let str_path2 = str_path.clone_in(&alloc);
-    assert_eq!(&*str_path2.text, "str");
-
-    // SAFETY: `&alloc` owns all four values.
-    unsafe {
-        bare.deallocate_in(&&alloc);
-        bare2.deallocate_in(&&alloc);
-        str_path.deallocate_in(&&alloc);
-        str_path2.deallocate_in(&&alloc);
-    }
-    alloc.assert_balanced();
+    assert_eq!(backing.allocations.get(), 2);
+    let alloc = NonCloneAlloc(&backing);
+    // SAFETY: `alloc` forwards to the same `backing` allocator that created both strings.
+    unsafe { holder.deallocate_in(&alloc) };
+    backing.assert_balanced();
 }
