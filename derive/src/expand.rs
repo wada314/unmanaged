@@ -6,8 +6,8 @@ use ::proc_macro2::{Span, TokenStream};
 use ::quote::{format_ident, quote};
 use ::syn::punctuated::Punctuated;
 use ::syn::{
-    Attribute, Data, DeriveInput, Error, Fields, GenericParam, Generics, Ident, Index, Meta,
-    Result, Token, TraitBoundModifier, Type, TypeParam, TypeParamBound, WherePredicate,
+    Attribute, Data, DeriveInput, Error, Fields, GenericParam, Generics, Ident, Index, LitStr,
+    Meta, Path, Result, Token, TraitBoundModifier, Type, TypeParam, TypeParamBound, WherePredicate,
 };
 
 #[derive(Clone, Copy)]
@@ -37,6 +37,8 @@ struct AllocSpec {
     is_fresh: bool,
     /// Bare type parameter ident if the allocator is one of the item's type parameters.
     alloc_param_ident: Option<Ident>,
+    /// `true` when an existing allocator type parameter already carries a `Clone` bound.
+    has_clone_bound: bool,
 }
 
 pub(crate) fn expand_clone_in(input: &DeriveInput) -> Result<TokenStream> {
@@ -59,7 +61,11 @@ fn expand(input: &DeriveInput, kind: TraitKind) -> Result<TokenStream> {
         ));
     }
 
-    let crate_path = quote!(::unmanaged);
+    reject_nested_unmanaged_attrs(&input.data)?;
+    let crate_path = match parse_unmanaged_crate_path(&input.attrs)? {
+        Some(path) => quote!(#path),
+        None => quote!(::unmanaged),
+    };
     let alloc_ident = Ident::new("__unmanaged_alloc", Span::mixed_site());
 
     let body = match kind {
@@ -91,21 +97,37 @@ fn expand(input: &DeriveInput, kind: TraitKind) -> Result<TokenStream> {
         );
     }
 
-    let predicates = &mut impl_generics_src.make_where_clause().predicates;
-    predicates.push(::syn::parse_quote!(#alloc_ty: #crate_path::__private::Allocator));
-    if kind.requires_alloc_clone() {
-        predicates.push(::syn::parse_quote!(#alloc_ty: ::core::clone::Clone));
+    let mut extra_predicates: Vec<WherePredicate> = Vec::new();
+    let needs_clone = kind.requires_alloc_clone() && !alloc.has_clone_bound;
+    match (alloc.is_fresh, needs_clone) {
+        (true, true) => extra_predicates.push(::syn::parse_quote!(
+            #alloc_ty: #crate_path::__private::Allocator + ::core::clone::Clone
+        )),
+        (true, false) => extra_predicates.push(::syn::parse_quote!(
+            #alloc_ty: #crate_path::__private::Allocator
+        )),
+        (false, true) => extra_predicates.push(::syn::parse_quote!(
+            #alloc_ty: ::core::clone::Clone
+        )),
+        (false, false) => {}
     }
 
     for param in &input.generics.params {
         if let GenericParam::Type(ty_param) = param {
             if alloc.alloc_param_ident.as_ref() != Some(&ty_param.ident) {
                 let ident = &ty_param.ident;
-                predicates.push(::syn::parse_quote!(
+                extra_predicates.push(::syn::parse_quote!(
                     #ident: #crate_path::#trait_ident<#alloc_ty>
                 ));
             }
         }
+    }
+
+    if !extra_predicates.is_empty() {
+        impl_generics_src
+            .make_where_clause()
+            .predicates
+            .extend(extra_predicates);
     }
 
     let (impl_generics, _, where_clause) = impl_generics_src.split_for_impl();
@@ -190,10 +212,12 @@ fn resolve_alloc(generics: &Generics, span: Span) -> Result<AllocSpec> {
     match matches.len() {
         1 => {
             let ident = matches.pop().expect("len checked to be 1");
+            let has_clone_bound = param_has_clone_bound(generics, &ident);
             Ok(AllocSpec {
                 ty: ::syn::parse_quote!(#ident),
                 is_fresh: false,
                 alloc_param_ident: Some(ident),
+                has_clone_bound,
             })
         }
         0 => {
@@ -202,6 +226,7 @@ fn resolve_alloc(generics: &Generics, span: Span) -> Result<AllocSpec> {
                 ty: ::syn::parse_quote!(#fresh),
                 is_fresh: true,
                 alloc_param_ident: None,
+                has_clone_bound: false,
             })
         }
         _ => {
@@ -269,6 +294,134 @@ fn bounds_include_allocator(bounds: &Punctuated<TypeParamBound, Token![+]>) -> b
             .last()
             .is_some_and(|seg| seg.ident == "Allocator" && seg.arguments.is_empty())
     })
+}
+
+fn path_is_std_clone(path: &Path) -> bool {
+    if path.segments.iter().any(|seg| !seg.arguments.is_empty()) {
+        return false;
+    }
+    match path.segments.len() {
+        1 => path.leading_colon.is_none() && path.segments[0].ident == "Clone",
+        3 => {
+            (path.segments[0].ident == "core" || path.segments[0].ident == "std")
+                && path.segments[1].ident == "clone"
+                && path.segments[2].ident == "Clone"
+        }
+        _ => false,
+    }
+}
+
+fn bounds_include_clone(bounds: &Punctuated<TypeParamBound, Token![+]>) -> bool {
+    bounds.iter().any(|bound| {
+        let TypeParamBound::Trait(trait_bound) = bound else {
+            return false;
+        };
+        if trait_bound.lifetimes.is_some()
+            || !matches!(trait_bound.modifier, TraitBoundModifier::None)
+        {
+            return false;
+        }
+        path_is_std_clone(&trait_bound.path)
+    })
+}
+
+fn param_has_clone_bound(generics: &Generics, ident: &Ident) -> bool {
+    for param in &generics.params {
+        if let GenericParam::Type(tp) = param {
+            if tp.ident == *ident && bounds_include_clone(&tp.bounds) {
+                return true;
+            }
+        }
+    }
+    if let Some(where_clause) = &generics.where_clause {
+        for pred in &where_clause.predicates {
+            if let WherePredicate::Type(pred_ty) = pred {
+                if pred_ty.lifetimes.is_none()
+                    && bare_type_param_ident(&pred_ty.bounded_ty) == Some(ident)
+                    && bounds_include_clone(&pred_ty.bounds)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_unmanaged_crate_path(attrs: &[Attribute]) -> Result<Option<Path>> {
+    let mut crate_path = None;
+    for attr in attrs {
+        if !attr.path().is_ident("unmanaged") {
+            continue;
+        }
+        if !matches!(attr.meta, Meta::List(_)) {
+            return Err(Error::new_spanned(
+                attr,
+                "expected `#[unmanaged(crate = path::to::unmanaged)]`",
+            ));
+        }
+        let mut saw_option = false;
+        attr.parse_nested_meta(|meta| {
+            saw_option = true;
+            if meta.path.is_ident("crate") {
+                if crate_path.is_some() {
+                    return Err(meta.error("duplicate `crate` option in `#[unmanaged(...)]`"));
+                }
+                let value = meta.value()?;
+                if value.peek(LitStr) {
+                    return Err(value.error(
+                        "expected a path without quotes, e.g. `#[unmanaged(crate = ::my_unmanaged)]`",
+                    ));
+                }
+                let path = value.call(Path::parse_mod_style)?;
+                crate_path = Some(path);
+                Ok(())
+            } else {
+                Err(meta.error(
+                    "unsupported `#[unmanaged(...)]` option; expected `crate = path::to::unmanaged`",
+                ))
+            }
+        })?;
+        if !saw_option {
+            return Err(Error::new_spanned(
+                attr,
+                "`#[unmanaged(...)]` requires at least one option, e.g. `crate = path::to::unmanaged`",
+            ));
+        }
+    }
+    Ok(crate_path)
+}
+
+fn reject_unmanaged_attr(attrs: &[Attribute]) -> Result<()> {
+    for attr in attrs {
+        if attr.path().is_ident("unmanaged") {
+            return Err(Error::new_spanned(
+                attr,
+                "`#[unmanaged(...)]` is only valid on structs and enums",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reject_nested_unmanaged_attrs(data: &Data) -> Result<()> {
+    match data {
+        Data::Struct(data) => {
+            for field in &data.fields {
+                reject_unmanaged_attr(&field.attrs)?;
+            }
+        }
+        Data::Enum(data) => {
+            for variant in &data.variants {
+                reject_unmanaged_attr(&variant.attrs)?;
+                for field in &variant.fields {
+                    reject_unmanaged_attr(&field.attrs)?;
+                }
+            }
+        }
+        Data::Union(_) => unreachable!("unions rejected in expand()"),
+    }
+    Ok(())
 }
 
 fn field_binding(index: usize) -> Ident {
@@ -795,5 +948,220 @@ mod tests {
         assert!(spec.is_fresh);
         let ty = &spec.ty;
         assert_eq!(::quote::quote!(#ty).to_string(), "__UnmanagedAlloc0");
+    }
+
+    #[test]
+    fn omits_redundant_allocator_and_clone_bounds() {
+        let alloc_only = parse("struct S<A: Allocator> { x: u32 }");
+        let dealloc = expand_deallocate_in(&alloc_only).unwrap().to_string();
+        assert!(
+            !dealloc.contains("where"),
+            "unexpected where clause: {dealloc}"
+        );
+        let clone = expand_clone_in(&alloc_only).unwrap().to_string();
+        assert!(
+            clone.contains("where A : :: core :: clone :: Clone"),
+            "expected only Clone bound, got: {clone}"
+        );
+        assert!(
+            !clone.contains("__private :: Allocator"),
+            "unexpected Allocator bound: {clone}"
+        );
+        let default = expand_default_in(&alloc_only).unwrap().to_string();
+        assert!(
+            default.contains("where A : :: core :: clone :: Clone"),
+            "expected only Clone bound, got: {default}"
+        );
+        assert!(
+            !default.contains("__private :: Allocator"),
+            "unexpected Allocator bound: {default}"
+        );
+
+        let inline_both = parse("struct S<A: Allocator + Clone = Global> { x: u32 }");
+        for out in [
+            expand_clone_in(&inline_both).unwrap().to_string(),
+            expand_default_in(&inline_both).unwrap().to_string(),
+            expand_deallocate_in(&inline_both).unwrap().to_string(),
+        ] {
+            assert!(!out.contains("where"), "unexpected where clause: {out}");
+        }
+
+        let where_both = parse("struct S<A> where A: Allocator + ::core::clone::Clone { x: u32 }");
+        let mixed_std = parse("struct S<A: Allocator> where A: std::clone::Clone { x: u32 }");
+        let mixed_rev = parse("struct S<A: Clone> where A: Allocator { x: u32 }");
+        for (input, expected_where_clones) in [(&where_both, 1), (&mixed_std, 1), (&mixed_rev, 0)] {
+            for out in [
+                expand_clone_in(input).unwrap().to_string(),
+                expand_default_in(input).unwrap().to_string(),
+                expand_deallocate_in(input).unwrap().to_string(),
+            ] {
+                let (_, after_where) = out.split_once("where").expect("input has where clause");
+                let (where_clause, _) = after_where
+                    .split_once('{')
+                    .expect("impl has body starting with `{`");
+                assert!(
+                    !where_clause.contains("__private :: Allocator"),
+                    "unexpected duplicate Allocator in: {out}"
+                );
+                assert_eq!(
+                    where_clause.matches("Clone").count(),
+                    expected_where_clones,
+                    "unexpected Clone count in where clause: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_clone_bound_for_non_std_or_hrtb_clone() {
+        let non_std = parse("struct S<A: Allocator + my_mod::Clone> { x: u32 }");
+        let hrtb_where = parse("struct S<A: Allocator> where for<'a> A: Clone { x: u32 }");
+        let hrtb_inline = parse("struct S<A: Allocator + for<'a> Clone> { x: u32 }");
+
+        for input in [&non_std, &hrtb_where, &hrtb_inline] {
+            for out in [
+                expand_clone_in(input).unwrap().to_string(),
+                expand_default_in(input).unwrap().to_string(),
+            ] {
+                assert!(
+                    out.contains("A : :: core :: clone :: Clone"),
+                    "expected explicit core Clone bound in: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_allocator_emits_combined_bounds() {
+        let unit = parse("struct Unit;");
+        let clone = expand_clone_in(&unit).unwrap().to_string();
+        assert!(
+            clone.contains(
+                "__UnmanagedAlloc : :: unmanaged :: __private :: Allocator + :: core :: clone :: Clone"
+            ),
+            "unexpected clone output: {clone}"
+        );
+        let default = expand_default_in(&unit).unwrap().to_string();
+        assert!(
+            default.contains(
+                "__UnmanagedAlloc : :: unmanaged :: __private :: Allocator + :: core :: clone :: Clone"
+            ),
+            "unexpected default output: {default}"
+        );
+        let dealloc = expand_deallocate_in(&unit).unwrap().to_string();
+        assert!(
+            dealloc.contains("__UnmanagedAlloc : :: unmanaged :: __private :: Allocator"),
+            "unexpected dealloc output: {dealloc}"
+        );
+        assert!(
+            !dealloc.contains("Clone"),
+            "dealloc should not require Clone: {dealloc}"
+        );
+    }
+
+    #[test]
+    fn crate_path_override_rewrites_all_generated_paths() {
+        let input =
+            parse("#[unmanaged(crate = ::custom::reexport)] struct S<T, A: Allocator> { a: T }");
+        for out in [
+            expand_clone_in(&input).unwrap().to_string(),
+            expand_default_in(&input).unwrap().to_string(),
+            expand_deallocate_in(&input).unwrap().to_string(),
+        ] {
+            assert!(
+                out.contains(":: custom :: reexport ::"),
+                "expected custom path in: {out}"
+            );
+            assert!(
+                !out.contains(":: unmanaged"),
+                "unexpected default ::unmanaged path in: {out}"
+            );
+        }
+
+        let fresh = parse("#[unmanaged(crate = ::custom::reexport)] struct Fresh<T>(T);");
+        for out in [
+            expand_clone_in(&fresh).unwrap().to_string(),
+            expand_default_in(&fresh).unwrap().to_string(),
+            expand_deallocate_in(&fresh).unwrap().to_string(),
+        ] {
+            assert!(
+                out.contains(":: custom :: reexport :: __private :: Allocator"),
+                "expected custom __private::Allocator path in: {out}"
+            );
+            assert!(
+                !out.contains(":: unmanaged"),
+                "unexpected default ::unmanaged path in: {out}"
+            );
+        }
+
+        let relative = parse("#[unmanaged(crate = crate::reexport)] struct R<A: Allocator>(A);");
+        assert!(expand_clone_in(&relative)
+            .unwrap()
+            .to_string()
+            .contains("crate :: reexport ::"));
+
+        let trailing =
+            parse("#[unmanaged(crate = ::custom::reexport,)] struct Tr<A: Allocator>(A);");
+        assert!(expand_deallocate_in(&trailing)
+            .unwrap()
+            .to_string()
+            .contains(":: custom :: reexport ::"));
+    }
+
+    #[test]
+    fn rejects_malformed_and_misplaced_unmanaged_attr() {
+        let bare = parse("#[unmanaged] struct S;");
+        assert_err_contains(expand_clone_in(&bare).unwrap_err(), "expected");
+
+        let name_value = parse("#[unmanaged = ::foo] struct S;");
+        assert_err_contains(expand_default_in(&name_value).unwrap_err(), "expected");
+
+        let empty = parse("#[unmanaged()] struct S;");
+        assert_err_contains(
+            expand_deallocate_in(&empty).unwrap_err(),
+            "at least one option",
+        );
+
+        let unknown = parse("#[unmanaged(foo = ::bar)] struct S;");
+        assert_err_contains(expand_clone_in(&unknown).unwrap_err(), "unsupported");
+
+        let missing_value = parse("#[unmanaged(crate)] struct S;");
+        assert_err_contains(expand_clone_in(&missing_value).unwrap_err(), "expected `=`");
+
+        let quoted = parse("#[unmanaged(crate = \"::foo\")] struct S;");
+        assert_err_contains(expand_clone_in(&quoted).unwrap_err(), "without quotes");
+
+        let generics = parse("#[unmanaged(crate = ::foo::<u32>)] struct S;");
+        assert!(expand_clone_in(&generics).is_err());
+
+        let dup_same = parse("#[unmanaged(crate = ::a, crate = ::b)] struct S;");
+        assert_err_contains(expand_clone_in(&dup_same).unwrap_err(), "duplicate `crate`");
+
+        let dup_two = parse("#[unmanaged(crate = ::a)] #[unmanaged(crate = ::b)] struct S;");
+        assert_err_contains(
+            expand_deallocate_in(&dup_two).unwrap_err(),
+            "duplicate `crate`",
+        );
+
+        let misplaced_cases = [
+            "struct S { #[unmanaged(crate = ::a)] x: u32 }",
+            "enum E { #[unmanaged(crate = ::a)] #[default] A }",
+            "enum E { #[default] A(#[unmanaged(crate = ::a)] u32) }",
+        ];
+        for src in misplaced_cases {
+            let input = parse(src);
+            assert_err_contains(
+                expand_clone_in(&input).unwrap_err(),
+                "only valid on structs and enums",
+            );
+            assert_err_contains(
+                expand_default_in(&input).unwrap_err(),
+                "only valid on structs and enums",
+            );
+            assert_err_contains(
+                expand_deallocate_in(&input).unwrap_err(),
+                "only valid on structs and enums",
+            );
+        }
     }
 }

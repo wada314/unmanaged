@@ -612,3 +612,155 @@ fn deallocate_in_does_not_require_clone_on_allocator() {
     unsafe { holder.deallocate_in(&alloc) };
     backing.assert_balanced();
 }
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct AllocAndClone<A: Allocator + Clone = Global> {
+    name: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct WhereAllocAndClone<A>
+where
+    A: Allocator + ::core::clone::Clone,
+{
+    name: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+#[test]
+fn existing_allocator_and_clone_bounds_round_trip() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+
+    let mut inline = AllocAndClone::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut inline.name, &alloc_a, "inline");
+    // SAFETY: `&alloc_a` owns `inline.values`.
+    unsafe { inline.values.with_alloc(&alloc_a) }.extend([1, 2]);
+    let inline_copy = inline.clone_in(&alloc_b);
+    assert_eq!(&*inline_copy.name, "inline");
+    assert_eq!(&*inline_copy.values, &[1, 2]);
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        inline.deallocate_in(&&alloc_a);
+        inline_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut where_bound = WhereAllocAndClone::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut where_bound.name, &alloc_a, "where");
+    // SAFETY: `&alloc_a` owns `where_bound.values`.
+    unsafe { where_bound.values.with_alloc(&alloc_a) }.extend([3, 4]);
+    let where_copy = where_bound.clone_in(&alloc_b);
+    assert_eq!(&*where_copy.name, "where");
+    assert_eq!(&*where_copy.values, &[3, 4]);
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        where_bound.deallocate_in(&&alloc_a);
+        where_copy.deallocate_in(&&alloc_b);
+    }
+
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
+
+mod my_clone {
+    pub trait Clone {}
+    impl<T> Clone for T {}
+}
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct CustomCloneBound<A: Allocator + my_clone::Clone> {
+    name: UnmanagedString<A>,
+}
+
+#[test]
+fn non_std_clone_bound_still_gets_core_clone_bound() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+    let mut value = CustomCloneBound::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut value.name, &alloc_a, "custom-clone");
+    let copy = value.clone_in(&alloc_b);
+    assert_eq!(&*copy.name, "custom-clone");
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        value.deallocate_in(&&alloc_a);
+        copy.deallocate_in(&&alloc_b);
+    }
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
+
+mod rt_reexport {
+    #[doc(hidden)]
+    pub use ::unmanaged as __unmanaged;
+    pub use ::unmanaged::{CloneIn, DeallocateIn, DefaultIn};
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+struct ReexportedRecord<A: Allocator> {
+    label: UnmanagedString<A>,
+    count: u32,
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+enum ReexportedEnum<A: Allocator> {
+    #[default]
+    Empty,
+    Text(UnmanagedString<A>),
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+struct ReexportedFresh<T> {
+    item: T,
+}
+
+#[test]
+fn crate_path_override_works_through_reexport() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+
+    let mut rec = ReexportedRecord::<&CountingAllocator>::default_in(&alloc_a);
+    rec.count = 7;
+    push_str(&mut rec.label, &alloc_a, "reexported");
+    let rec_copy = rec.clone_in(&alloc_b);
+    assert_eq!(rec_copy.count, 7);
+    assert_eq!(&*rec_copy.label, "reexported");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        rec.deallocate_in(&&alloc_a);
+        rec_copy.deallocate_in(&&alloc_b);
+    }
+
+    let empty = ReexportedEnum::<&CountingAllocator>::default_in(&alloc_a);
+    assert!(matches!(empty, ReexportedEnum::Empty));
+    let mut text = UnmanagedString::default_in(&alloc_a);
+    push_str(&mut text, &alloc_a, "variant");
+    let filled = ReexportedEnum::Text(text);
+    let filled_copy = filled.clone_in(&alloc_b);
+    match &filled_copy {
+        ReexportedEnum::Text(s) => assert_eq!(&**s, "variant"),
+        ReexportedEnum::Empty => panic!("expected Text variant"),
+    }
+    // SAFETY: each enum is released with its owning allocator.
+    unsafe {
+        empty.deallocate_in(&&alloc_a);
+        filled.deallocate_in(&&alloc_a);
+        filled_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut fresh = ReexportedFresh::<UnmanagedString<&CountingAllocator>>::default_in(&alloc_a);
+    push_str(&mut fresh.item, &alloc_a, "fresh");
+    let fresh_copy = fresh.clone_in(&alloc_b);
+    assert_eq!(&*fresh_copy.item, "fresh");
+    // SAFETY: each wrapper is released with its owning allocator.
+    unsafe {
+        fresh.deallocate_in(&&alloc_a);
+        fresh_copy.deallocate_in(&&alloc_b);
+    }
+
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
