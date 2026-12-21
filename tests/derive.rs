@@ -1,10 +1,11 @@
 //! Integration tests for `#[derive(CloneIn, DefaultIn, DeallocateIn)]`.
 
-use ::allocator_api2::alloc::{AllocError, Allocator, Global};
 use ::core::alloc::Layout;
+use ::core::alloc::{AllocError, Allocator};
 use ::core::cell::{Cell, RefCell};
 use ::core::marker::PhantomData;
 use ::core::ptr::NonNull;
+use ::std::alloc::Global;
 use ::unmanaged::{
     CloneIn, DeallocateIn, DefaultIn, String, UnmanagedBox, UnmanagedString, UnmanagedVec,
 };

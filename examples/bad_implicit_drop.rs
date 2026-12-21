@@ -4,12 +4,12 @@
 //! Like `ok_deallocate`, this uses a move-only allocator borrowed by reference
 //! to emphasize that the allocator need not be `Copy` or `Clone`.
 
-use ::allocator_api2::alloc::AllocError;
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::alloc::Global;
+use ::core::alloc::AllocError;
+use ::core::alloc::Allocator;
 use ::core::alloc::Layout;
 use ::core::cell::Cell;
 use ::core::ptr::NonNull;
+use ::std::alloc::Global;
 use ::unmanaged::UnmanagedVec;
 
 /// A move-only allocator (neither `Copy` nor `Clone`) forwarding to `Global`.

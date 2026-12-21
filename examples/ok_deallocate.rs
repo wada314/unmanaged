@@ -4,12 +4,12 @@
 //! `Copy` or `Clone`. We own a single move-only allocator and lend it out by
 //! reference (`&A` implements `Allocator` for any `A: Allocator`).
 
-use ::allocator_api2::alloc::AllocError;
-use ::allocator_api2::alloc::Allocator;
-use ::allocator_api2::alloc::Global;
+use ::core::alloc::AllocError;
+use ::core::alloc::Allocator;
 use ::core::alloc::Layout;
 use ::core::cell::Cell;
 use ::core::ptr::NonNull;
+use ::std::alloc::Global;
 use ::unmanaged::UnmanagedVec;
 
 /// A minimal allocator that forwards to `Global` while counting allocate /

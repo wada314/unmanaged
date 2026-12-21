@@ -37,7 +37,8 @@
 //! - Every non-allocator type parameter `T` receives `T: CloneIn<A>`, `T: DefaultIn<A>`, or
 //!   `T: DeallocateIn<A>`.
 //! - `CloneIn` and `DefaultIn` require `A: Allocator + Clone` (including on 0- or 1-field types,
-//!   for SemVer stability if fields are later added).
+//!   for SemVer stability if fields are later added); they clone `alloc` per field and expect
+//!   `alloc.clone()` to yield an equivalent allocator.
 //! - `DeallocateIn` requires only `A: Allocator`, releases fields in declaration order, and
 //!   triggers E0509 for `Drop` types that have at least one non-`Copy` field. `Drop` types with
 //!   zero fields or only `Copy` fields (for example raw-pointer handles) still compile and run
@@ -81,7 +82,7 @@ use ::proc_macro::TokenStream;
 /// # Example
 ///
 /// ```ignore
-/// use allocator_api2::alloc::Allocator;
+/// use core::alloc::Allocator;
 /// use unmanaged::{CloneIn, UnmanagedString, UnmanagedVec};
 ///
 /// #[derive(CloneIn)]
@@ -135,7 +136,7 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 /// # Examples
 ///
 /// ```ignore
-/// use allocator_api2::alloc::Allocator;
+/// use core::alloc::Allocator;
 /// use unmanaged::{DefaultIn, UnmanagedString, UnmanagedVec};
 ///
 /// #[derive(DefaultIn)]
@@ -166,7 +167,7 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 /// For an enum with `#[default]`:
 ///
 /// ```ignore
-/// use allocator_api2::alloc::Allocator;
+/// use core::alloc::Allocator;
 /// use unmanaged::{DefaultIn, UnmanagedString};
 ///
 /// #[derive(DefaultIn)]
@@ -217,7 +218,7 @@ pub fn derive_default_in(input: TokenStream) -> TokenStream {
 /// # Example
 ///
 /// ```ignore
-/// use allocator_api2::alloc::Allocator;
+/// use core::alloc::Allocator;
 /// use unmanaged::{DeallocateIn, UnmanagedString, UnmanagedVec};
 ///
 /// #[derive(DeallocateIn)]

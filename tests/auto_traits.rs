@@ -1,6 +1,6 @@
 //! Compile-time auto-trait coverage for the public unmanaged types.
 
-use ::allocator_api2::alloc::Global;
+use ::std::alloc::Global;
 use ::unmanaged::{String, UnmanagedBox, UnmanagedString, UnmanagedVec};
 
 #[test]

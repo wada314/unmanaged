@@ -16,25 +16,40 @@
 //!
 //! # Example
 //!
-//! The example below uses [bumpalo](https://crates.io/crates/bumpalo), the de
-//! facto standard third-party bump/arena allocator in Rust, where `&Bump` is a
-//! pointer-sized allocator handle. Storing `&Bump` once in `Record` instead of
-//! inside every collection field saves one pointer per additional field:
+//! Storing `&MyAllocator` once in `Record` instead of inside every collection
+//! field saves one pointer per additional field:
 //!
 //! ```
-//! use allocator_api2::vec::Vec;
-//! use bumpalo::Bump;
+//! # use core::alloc::{AllocError, Allocator, Layout};
+//! # use core::ptr::NonNull;
+//! # use std::alloc::Global;
+//! # struct MyAllocator;
+//! # impl MyAllocator {
+//! #     fn new() -> Self {
+//! #         Self
+//! #     }
+//! # }
+//! # // SAFETY: delegates directly to `Global`.
+//! # unsafe impl Allocator for MyAllocator {
+//! #     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+//! #         Global.allocate(layout)
+//! #     }
+//! #     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+//! #         // SAFETY: `ptr` was allocated by `Global` through this allocator.
+//! #         unsafe { Global.deallocate(ptr, layout) }
+//! #     }
+//! # }
 //! use core::mem::size_of;
 //! use unmanaged::{String, UnmanagedString, UnmanagedVec};
 //!
 //! struct Record<'a> {
-//!     alloc: &'a Bump,
-//!     label: UnmanagedString<&'a Bump>,
-//!     values: UnmanagedVec<u32, &'a Bump>,
+//!     alloc: &'a MyAllocator,
+//!     label: UnmanagedString<&'a MyAllocator>,
+//!     values: UnmanagedVec<u32, &'a MyAllocator>,
 //! }
 //!
 //! impl<'a> Record<'a> {
-//!     fn new_in(alloc: &'a Bump) -> Self {
+//!     fn new_in(alloc: &'a MyAllocator) -> Self {
 //!         Self {
 //!             alloc,
 //!             label: UnmanagedString::new(alloc),
@@ -52,16 +67,16 @@
 //! }
 //!
 //! struct ManagedRecord<'a> {
-//!     label: String<&'a Bump>,
-//!     values: Vec<u32, &'a Bump>,
+//!     label: String<&'a MyAllocator>,
+//!     values: Vec<u32, &'a MyAllocator>,
 //! }
 //!
-//! // 7 words (1 `&Bump` + 2 * 3) vs 8 words (2 * 4).
+//! // 7 words (1 `&MyAllocator` + 2 * 3) vs 8 words (2 * 4).
 //! // Each additional collection field saves another pointer.
 //! assert!(size_of::<Record<'_>>() < size_of::<ManagedRecord<'_>>());
 //!
-//! let bump = Bump::new();
-//! let mut record = Record::new_in(&bump);
+//! let alloc = MyAllocator::new();
+//! let mut record = Record::new_in(&alloc);
 //!
 //! {
 //!     // SAFETY: `record.alloc` owns `record.label` and `record.values`.
@@ -87,8 +102,26 @@
 //! ```
 //! # #[cfg(feature = "derive")]
 //! # fn main() {
-//! use allocator_api2::alloc::Allocator;
-//! use bumpalo::Bump;
+//! # use core::alloc::{AllocError, Layout};
+//! # use core::ptr::NonNull;
+//! # use std::alloc::Global;
+//! # struct MyAllocator;
+//! # impl MyAllocator {
+//! #     fn new() -> Self {
+//! #         Self
+//! #     }
+//! # }
+//! # // SAFETY: delegates directly to `Global`.
+//! # unsafe impl core::alloc::Allocator for MyAllocator {
+//! #     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+//! #         Global.allocate(layout)
+//! #     }
+//! #     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+//! #         // SAFETY: `ptr` was allocated by `Global` through this allocator.
+//! #         unsafe { Global.deallocate(ptr, layout) }
+//! #     }
+//! # }
+//! use core::alloc::Allocator;
 //! use unmanaged::{CloneIn, DeallocateIn, DefaultIn, UnmanagedString, UnmanagedVec};
 //!
 //! #[derive(CloneIn, DefaultIn, DeallocateIn)]
@@ -97,8 +130,8 @@
 //!     values: UnmanagedVec<u32, A>,
 //! }
 //!
-//! let bump = Bump::new();
-//! let alloc = &bump;
+//! let alloc_backing = MyAllocator::new();
+//! let alloc = &alloc_backing;
 //!
 //! let mut record = Record::default_in(alloc);
 //! // SAFETY: `alloc` owns `record.label`.
@@ -106,8 +139,8 @@
 //! // SAFETY: `alloc` owns `record.values`.
 //! unsafe { record.values.with_alloc(alloc) }.extend([1, 2, 3]);
 //!
-//! let other_bump = Bump::new();
-//! let other_alloc = &other_bump;
+//! let other_backing = MyAllocator::new();
+//! let other_alloc = &other_backing;
 //! let copy = record.clone_in(other_alloc);
 //! assert_eq!(&*copy.label, "item");
 //! assert_eq!(&copy.values[..], &[1, 2, 3]);
@@ -133,7 +166,7 @@ pub mod vec;
 /// Internal re-exports used by `#[derive(...)]` macro expansions.
 #[doc(hidden)]
 pub mod __private {
-    pub use ::allocator_api2::alloc::Allocator;
+    pub use ::core::alloc::Allocator;
 }
 
 pub use crate::boxed::UnmanagedBox;

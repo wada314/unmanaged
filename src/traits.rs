@@ -3,7 +3,7 @@
 //! These traits exist so a container can be generic over element types that
 //! themselves need an allocator to copy or free (nested unmanaged values).
 
-use ::allocator_api2::alloc::Allocator;
+use ::core::alloc::Allocator;
 
 /// Allocate a deep copy of `self` in `alloc`.
 ///
@@ -11,6 +11,11 @@ use ::allocator_api2::alloc::Allocator;
 /// that owns `self`.
 ///
 /// [`Copy`] types ignore `alloc` (bitwise copy). Heap-backed types use it.
+///
+/// Callers that later release the returned value through a single `&alloc`
+/// (via [`DeallocateIn`]) rely on dropping the passed `alloc` not invalidating
+/// allocations and on `alloc.clone()` returning an equivalent allocator (since
+/// [`Allocator`] + [`Clone`] does not enforce clone equivalence on its own).
 pub trait CloneIn<A: Allocator> {
     /// Allocates the copy in `alloc`.
     fn clone_in(&self, alloc: A) -> Self;
@@ -25,6 +30,11 @@ pub trait CloneIn<A: Allocator> {
 /// Do **not** implement [`Default`] in a way that picks an allocator and then
 /// rely on the [`Copy`] blanket here — non-`Copy` messages must impl `DefaultIn`
 /// explicitly so the caller's `alloc` is honored.
+///
+/// Callers that later release the returned value through a single `&alloc`
+/// (via [`DeallocateIn`]) rely on dropping the passed `alloc` not invalidating
+/// allocations and on `alloc.clone()` returning an equivalent allocator (since
+/// [`Allocator`] + [`Clone`] does not enforce clone equivalence on its own).
 pub trait DefaultIn<A: Allocator> {
     /// Builds the empty / type-zero value, using `alloc` when heap-backed.
     fn default_in(alloc: A) -> Self;
@@ -38,6 +48,10 @@ pub trait DefaultIn<A: Allocator> {
 /// - `[T]` → [`UnmanagedVec`](crate::UnmanagedVec) (cf. `Vec<T>`)
 ///
 /// `alloc` owns the returned value's buffers when the owned form is heap-backed.
+/// Callers that later release the returned value through a single `&alloc`
+/// (via [`DeallocateIn`]) rely on dropping the passed `alloc` not invalidating
+/// allocations and on `alloc.clone()` returning an equivalent allocator (since
+/// [`Allocator`] + [`Clone`] does not enforce clone equivalence on its own).
 pub trait ToOwnedIn<A: Allocator> {
     /// Owned form produced in `alloc`.
     type Owned;

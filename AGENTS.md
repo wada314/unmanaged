@@ -37,7 +37,7 @@ RUSTDOCFLAGS='-D warnings' cargo doc --manifest-path derive/Cargo.toml --no-deps
 
 - Do not implement a silent `Drop` that frees memory. The panic-on-drop behaviour is the product.
 - Construction / clone / free take the allocator as an argument (`DefaultIn`, `CloneIn`, `deallocate` / `DeallocateIn`). Do not add `Default` that picks `Global` and then ignore the caller's `A`.
-- `allocator-api2` is the allocator trait (`default-features = false`, `features = ["alloc"]`).
+- Uses the standard library `core::alloc::Allocator` / `alloc` APIs (Rust `1.100.0+`, no `allocator-api2` dependency).
 - Keep the crate `no_std` + `extern crate alloc`.
 - Do not add a `[workspace]` table to `Cargo.toml` or `derive/Cargo.toml`; `unmanaged` is vendored as a `puroro` workspace member submodule. Because `derive` is an optional path dependency, standalone `unmanaged` treats `derive/` separately (so invoke `unmanaged-derive` via `--manifest-path derive/Cargo.toml` and keep `derive/Cargo.lock` committed), while `cargo fmt --all` formats both crates.
 
@@ -52,5 +52,4 @@ Left for after 0.1.0. None of these block the first publish.
 
 - Owned `IntoIterator` for `UnmanagedVec`. `&` and `&mut` iteration already exist. An owning iterator has to free the buffer, so it needs the allocator that created it.
 - A clear-style API that releases nested unmanaged elements one by one through `DeallocateIn`. Bulk free stays `deallocate`. On a guard, `clear`, `truncate`, and `drain` call element `Drop`, which panics for unmanaged elements.
-- Declare `rust-version` only after an MSRV is actually checked.
 - Add `CHANGELOG.md` when release notes are worth keeping.
