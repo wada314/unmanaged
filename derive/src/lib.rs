@@ -16,11 +16,19 @@
 //! - [`DeallocateIn`] — derives `unmanaged::DeallocateIn<A>` for structs and enums by releasing
 //!   each field in declaration order through `&alloc`.
 //!
-//! `CloneIn` and `DeallocateIn` take no helper attributes. `DefaultIn` accepts only `#[default]`
-//! on enum variants.
+//! All three derives accept `#[unmanaged(crate = path::to::unmanaged)]` on the container.
+//! `DefaultIn` additionally accepts `#[default]` on enum variants.
 //!
 //! `Copy` types already receive blanket implementations of `CloneIn` and `DeallocateIn` (and
 //! `DefaultIn` when also `Default`), so they should not derive these traits.
+//!
+//! # Crate path override
+//!
+//! When `unmanaged` is re-exported by a runtime crate or renamed in `Cargo.toml`, add
+//! `#[unmanaged(crate = path::to::unmanaged)]` on the struct or enum (for example
+//! `#[unmanaged(crate = ::my_rt::__unmanaged)]`). The path must refer to the `unmanaged` crate
+//! itself (such as `#[doc(hidden)] pub use ::unmanaged as __unmanaged;`), not only the individual
+//! traits, because generated impls may reference internal items such as `__private::Allocator`.
 //!
 //! # Allocator inference
 //!
@@ -39,10 +47,15 @@
 //! - `CloneIn` and `DefaultIn` require `A: Allocator + Clone` (including on 0- or 1-field types,
 //!   for SemVer stability if fields are later added); they clone `alloc` per field and expect
 //!   `alloc.clone()` to yield an equivalent allocator.
-//! - `DeallocateIn` requires only `A: Allocator`, releases fields in declaration order, and
-//!   triggers E0509 for `Drop` types that have at least one non-`Copy` field. `Drop` types with
-//!   zero fields or only `Copy` fields (for example raw-pointer handles) still compile and run
-//!   `Drop::drop` at the end of `deallocate_in`, so implement `DeallocateIn` manually for those.
+//! - Redundant `Allocator` bounds already present on an inferred `A` are omitted (assuming the
+//!   matched `Allocator` bound implies `core::alloc::Allocator`). For `CloneIn` and `DefaultIn`,
+//!   redundant `Clone` bounds are also omitted syntactically when `A` carries `Clone`,
+//!   `core::clone::Clone`, or `std::clone::Clone` (assuming bare `Clone` is not shadowed).
+//! - `DeallocateIn` requires only `A: Allocator` (omitting redundant `Allocator` bounds as above),
+//!   releases fields in declaration order, and triggers E0509 for `Drop` types that have at least
+//!   one non-`Copy` field. `Drop` types with zero fields or only `Copy` fields (for example
+//!   raw-pointer handles) still compile and run `Drop::drop` at the end of `deallocate_in`, so
+//!   implement `DeallocateIn` manually for those.
 //! - If a field panics mid-`clone_in`, mid-`default_in`, or mid-`deallocate_in` (for example on
 //!   OOM), unwinding implicitly drops already-constructed or remaining unmanaged fields, which will
 //!   double-panic and abort (matching `UnmanagedBox::default_in` and `UnmanagedVec::clone_in`).
@@ -50,8 +63,8 @@
 //! # Manual implementation
 //!
 //! Implement the traits manually for unsupported cases such as unions, multiple `Allocator` type
-//! parameters, concrete allocators (for example `Global`), custom bounds (for example
-//! `PhantomData<NonImpl>` or associated types), or a renamed `unmanaged` dependency.
+//! parameters, concrete allocators (for example `Global`), or custom bounds (for example
+//! `PhantomData<NonImpl>` or associated types).
 //!
 //! Standard non-`Copy` containers such as `Option<UnmanagedString<A>>` or tuples/arrays holding
 //! unmanaged values do not implement `CloneIn`, `DefaultIn`, or `DeallocateIn` because of the
@@ -71,13 +84,15 @@ use ::proc_macro::TokenStream;
 /// # Bounds
 ///
 /// - Requires `A: Allocator + Clone` (including on 0- or 1-field types, for SemVer stability).
+/// - Omits redundant `Allocator` and `core`/`std` `Clone` bounds already present on `A`.
 /// - Adds `T: CloneIn<A>` for every non-allocator type parameter `T`.
 ///
 /// # Attributes and unsupported cases
 ///
-/// Takes no helper attributes. Implement manually for unions, multiple `Allocator` parameters,
-/// concrete allocators, custom bounds, `Drop`/unwinding customization, or a renamed `unmanaged`
-/// dependency.
+/// Accepts `#[unmanaged(crate = path::to::unmanaged)]` on the struct or enum to override the
+/// `unmanaged` crate path (the target must re-export the crate itself, not only the traits).
+/// Implement manually for unions, multiple `Allocator` parameters, concrete allocators, custom
+/// bounds, or `Drop`/unwinding customization.
 ///
 /// # Example
 ///
@@ -97,7 +112,7 @@ use ::proc_macro::TokenStream;
 /// ```ignore
 /// impl<T, A: Allocator> unmanaged::CloneIn<A> for Record<T, A>
 /// where
-///     A: Allocator + Clone,
+///     A: Clone,
 ///     T: unmanaged::CloneIn<A>,
 /// {
 ///     #[inline]
@@ -109,7 +124,7 @@ use ::proc_macro::TokenStream;
 ///     }
 /// }
 /// ```
-#[proc_macro_derive(CloneIn)]
+#[proc_macro_derive(CloneIn, attributes(unmanaged))]
 pub fn derive_clone_in(input: TokenStream) -> TokenStream {
     let input = ::syn::parse_macro_input!(input as ::syn::DeriveInput);
     crate::expand::expand_clone_in(&input)
@@ -125,12 +140,15 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 ///
 /// # Attributes
 ///
-/// On enums, mark exactly one variant (unit, tuple, or struct) with `#[default]`. Structs and
-/// fields must not carry `#[default]`.
+/// - On enums, mark exactly one variant (unit, tuple, or struct) with `#[default]`. Structs and
+///   fields must not carry `#[default]`.
+/// - On structs or enums, `#[unmanaged(crate = path::to::unmanaged)]` overrides the `unmanaged`
+///   crate path (the target must re-export the crate itself, not only the traits).
 ///
 /// # Bounds
 ///
 /// - Requires `A: Allocator + Clone` (including on 0- or 1-field types, for SemVer stability).
+/// - Omits redundant `Allocator` and `core`/`std` `Clone` bounds already present on `A`.
 /// - Adds `T: DefaultIn<A>` for every non-allocator type parameter `T`.
 ///
 /// # Examples
@@ -151,7 +169,7 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 /// ```ignore
 /// impl<T, A: Allocator> unmanaged::DefaultIn<A> for Record<T, A>
 /// where
-///     A: Allocator + Clone,
+///     A: Clone,
 ///     T: unmanaged::DefaultIn<A>,
 /// {
 ///     #[inline]
@@ -183,7 +201,7 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 /// ```ignore
 /// impl<A: Allocator> unmanaged::DefaultIn<A> for Entry<A>
 /// where
-///     A: Allocator + Clone,
+///     A: Clone,
 /// {
 ///     #[inline]
 ///     fn default_in(alloc: A) -> Self {
@@ -192,7 +210,7 @@ pub fn derive_clone_in(input: TokenStream) -> TokenStream {
 ///     }
 /// }
 /// ```
-#[proc_macro_derive(DefaultIn, attributes(default))]
+#[proc_macro_derive(DefaultIn, attributes(default, unmanaged))]
 pub fn derive_default_in(input: TokenStream) -> TokenStream {
     let input = ::syn::parse_macro_input!(input as ::syn::DeriveInput);
     crate::expand::expand_default_in(&input)
@@ -207,9 +225,15 @@ pub fn derive_default_in(input: TokenStream) -> TokenStream {
 /// non-HRTB `where`-clause bound); if none is found, a fresh allocator type parameter is added to
 /// the generated `impl`. Multiple `Allocator`-bounded parameters produce a compile error.
 ///
+/// # Attributes
+///
+/// Accepts `#[unmanaged(crate = path::to::unmanaged)]` on the struct or enum to override the
+/// `unmanaged` crate path (the target must re-export the crate itself, not only the traits).
+///
 /// # Bounds and `Drop`
 ///
 /// - Requires `A: Allocator` (does not require `Clone`).
+/// - Omits redundant `Allocator` bounds already present on `A`.
 /// - Adds `T: DeallocateIn<A>` for every non-allocator type parameter `T`.
 /// - `Drop` types with at least one non-`Copy` field fail to compile with E0509. `Drop` types
 ///   with zero fields or only `Copy` fields still compile and run `Drop::drop` at the end of
@@ -233,7 +257,6 @@ pub fn derive_default_in(input: TokenStream) -> TokenStream {
 /// ```ignore
 /// impl<T, A: Allocator> unmanaged::DeallocateIn<A> for Record<T, A>
 /// where
-///     A: Allocator,
 ///     T: unmanaged::DeallocateIn<A>,
 /// {
 ///     #[inline]
@@ -244,7 +267,7 @@ pub fn derive_default_in(input: TokenStream) -> TokenStream {
 ///     }
 /// }
 /// ```
-#[proc_macro_derive(DeallocateIn)]
+#[proc_macro_derive(DeallocateIn, attributes(unmanaged))]
 pub fn derive_deallocate_in(input: TokenStream) -> TokenStream {
     let input = ::syn::parse_macro_input!(input as ::syn::DeriveInput);
     crate::expand::expand_deallocate_in(&input)

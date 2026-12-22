@@ -612,3 +612,257 @@ fn deallocate_in_does_not_require_clone_on_allocator() {
     unsafe { holder.deallocate_in(&alloc) };
     backing.assert_balanced();
 }
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct AllocAndClone<A: Allocator + Clone = Global> {
+    name: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct WhereAllocAndClone<A>
+where
+    A: Allocator + ::core::clone::Clone,
+{
+    name: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+#[test]
+fn existing_allocator_and_clone_bounds_round_trip() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+
+    let mut inline = AllocAndClone::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut inline.name, &alloc_a, "inline");
+    // SAFETY: `&alloc_a` owns `inline.values`.
+    unsafe { inline.values.with_alloc(&alloc_a) }.extend([1, 2]);
+    let inline_copy = inline.clone_in(&alloc_b);
+    assert_eq!(&*inline_copy.name, "inline");
+    assert_eq!(&*inline_copy.values, &[1, 2]);
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        inline.deallocate_in(&&alloc_a);
+        inline_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut where_bound = WhereAllocAndClone::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut where_bound.name, &alloc_a, "where");
+    // SAFETY: `&alloc_a` owns `where_bound.values`.
+    unsafe { where_bound.values.with_alloc(&alloc_a) }.extend([3, 4]);
+    let where_copy = where_bound.clone_in(&alloc_b);
+    assert_eq!(&*where_copy.name, "where");
+    assert_eq!(&*where_copy.values, &[3, 4]);
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        where_bound.deallocate_in(&&alloc_a);
+        where_copy.deallocate_in(&&alloc_b);
+    }
+
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
+
+mod my_clone {
+    pub trait Clone {}
+    impl<T> Clone for T {}
+}
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+struct CustomCloneBound<A: Allocator + my_clone::Clone> {
+    name: UnmanagedString<A>,
+    values: UnmanagedVec<u32, A>,
+}
+
+#[test]
+fn non_std_clone_bound_still_gets_core_clone_bound() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+    let mut value = CustomCloneBound::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut value.name, &alloc_a, "custom-clone");
+    // SAFETY: `&alloc_a` owns `value.values`.
+    unsafe { value.values.with_alloc(&alloc_a) }.extend([10, 20]);
+    let copy = value.clone_in(&alloc_b);
+    assert_eq!(&*copy.name, "custom-clone");
+    assert_eq!(&*copy.values, &[10, 20]);
+    // SAFETY: each value is released with its owning allocator.
+    unsafe {
+        value.deallocate_in(&&alloc_a);
+        copy.deallocate_in(&&alloc_b);
+    }
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
+
+mod rt_reexport {
+    #[doc(hidden)]
+    pub use ::unmanaged as __unmanaged;
+    pub use ::unmanaged::{CloneIn, DeallocateIn, DefaultIn};
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+struct ReexportedRecord<A: Allocator> {
+    label: UnmanagedString<A>,
+    count: u32,
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+enum ReexportedEnum<A: Allocator> {
+    #[default]
+    Empty,
+    Text(UnmanagedString<A>),
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = rt_reexport::__unmanaged)]
+struct ReexportedFresh<T> {
+    item: T,
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = crate::rt_reexport::__unmanaged)]
+struct CratePathRecord<A: Allocator> {
+    label: UnmanagedString<A>,
+}
+
+#[derive(rt_reexport::CloneIn, rt_reexport::DefaultIn, rt_reexport::DeallocateIn)]
+#[unmanaged(crate = self::rt_reexport::__unmanaged)]
+struct SelfPathRecord<A: Allocator> {
+    label: UnmanagedString<A>,
+}
+
+#[derive(CloneIn, DefaultIn, DeallocateIn)]
+#[unmanaged(crate = ::unmanaged)]
+struct AbsPathRecord<A: Allocator> {
+    label: UnmanagedString<A>,
+}
+
+mod nested_reexport {
+    use ::core::alloc::Allocator;
+    use ::unmanaged::UnmanagedString;
+
+    #[derive(
+        super::rt_reexport::CloneIn, super::rt_reexport::DefaultIn, super::rt_reexport::DeallocateIn,
+    )]
+    #[unmanaged(crate = super::rt_reexport::__unmanaged)]
+    pub struct SuperPathRecord<A: Allocator> {
+        pub label: UnmanagedString<A>,
+    }
+}
+
+macro_rules! define_reexported_record {
+    ($name:ident) => {
+        #[derive(
+            $crate::rt_reexport::CloneIn,
+            $crate::rt_reexport::DefaultIn,
+            $crate::rt_reexport::DeallocateIn,
+        )]
+        #[unmanaged(crate = $crate::rt_reexport::__unmanaged)]
+        struct $name<A: Allocator> {
+            label: UnmanagedString<A>,
+        }
+    };
+}
+
+define_reexported_record!(MacroCratePathRecord);
+
+#[test]
+fn crate_path_override_works_through_reexport() {
+    let alloc_a = CountingAllocator::new();
+    let alloc_b = CountingAllocator::new();
+
+    let mut rec = ReexportedRecord::<&CountingAllocator>::default_in(&alloc_a);
+    rec.count = 7;
+    push_str(&mut rec.label, &alloc_a, "reexported");
+    let rec_copy = rec.clone_in(&alloc_b);
+    assert_eq!(rec_copy.count, 7);
+    assert_eq!(&*rec_copy.label, "reexported");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        rec.deallocate_in(&&alloc_a);
+        rec_copy.deallocate_in(&&alloc_b);
+    }
+
+    let empty = ReexportedEnum::<&CountingAllocator>::default_in(&alloc_a);
+    assert!(matches!(empty, ReexportedEnum::Empty));
+    let mut text = UnmanagedString::default_in(&alloc_a);
+    push_str(&mut text, &alloc_a, "variant");
+    let filled = ReexportedEnum::Text(text);
+    let filled_copy = filled.clone_in(&alloc_b);
+    match &filled_copy {
+        ReexportedEnum::Text(s) => assert_eq!(&**s, "variant"),
+        ReexportedEnum::Empty => panic!("expected Text variant"),
+    }
+    // SAFETY: each enum is released with its owning allocator.
+    unsafe {
+        empty.deallocate_in(&&alloc_a);
+        filled.deallocate_in(&&alloc_a);
+        filled_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut fresh = ReexportedFresh::<UnmanagedString<&CountingAllocator>>::default_in(&alloc_a);
+    push_str(&mut fresh.item, &alloc_a, "fresh");
+    let fresh_copy = fresh.clone_in(&alloc_b);
+    assert_eq!(&*fresh_copy.item, "fresh");
+    // SAFETY: each wrapper is released with its owning allocator.
+    unsafe {
+        fresh.deallocate_in(&&alloc_a);
+        fresh_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut crate_rec = CratePathRecord::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut crate_rec.label, &alloc_a, "crate");
+    let crate_copy = crate_rec.clone_in(&alloc_b);
+    assert_eq!(&*crate_copy.label, "crate");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        crate_rec.deallocate_in(&&alloc_a);
+        crate_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut self_rec = SelfPathRecord::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut self_rec.label, &alloc_a, "self");
+    let self_copy = self_rec.clone_in(&alloc_b);
+    assert_eq!(&*self_copy.label, "self");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        self_rec.deallocate_in(&&alloc_a);
+        self_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut abs_rec = AbsPathRecord::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut abs_rec.label, &alloc_a, "abs");
+    let abs_copy = abs_rec.clone_in(&alloc_b);
+    assert_eq!(&*abs_copy.label, "abs");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        abs_rec.deallocate_in(&&alloc_a);
+        abs_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut super_rec =
+        nested_reexport::SuperPathRecord::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut super_rec.label, &alloc_a, "super");
+    let super_copy = super_rec.clone_in(&alloc_b);
+    assert_eq!(&*super_copy.label, "super");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        super_rec.deallocate_in(&&alloc_a);
+        super_copy.deallocate_in(&&alloc_b);
+    }
+
+    let mut macro_rec = MacroCratePathRecord::<&CountingAllocator>::default_in(&alloc_a);
+    push_str(&mut macro_rec.label, &alloc_a, "macro");
+    let macro_copy = macro_rec.clone_in(&alloc_b);
+    assert_eq!(&*macro_copy.label, "macro");
+    // SAFETY: each record is released with its owning allocator.
+    unsafe {
+        macro_rec.deallocate_in(&&alloc_a);
+        macro_copy.deallocate_in(&&alloc_b);
+    }
+
+    alloc_a.assert_balanced();
+    alloc_b.assert_balanced();
+}
